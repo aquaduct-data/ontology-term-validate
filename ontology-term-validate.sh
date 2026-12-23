@@ -18,7 +18,9 @@
 #   reStructuredText, JSON and more), resolves each CURIE against
 #   EBI OLS4, and classifies each pair:
 #     MISMATCH   — CURIE resolves, to a DIFFERENT label than the one written
-#     UNRESOLVED — lookup failed / term not found / prefix not in OLS4
+#     UNRESOLVED — lookup failed / term not found / prefix not in OLS4, or a
+#                  YAML label this reader cannot read (reason=value-not-read:
+#                  an unclosed quote, text after it, a value on further lines)
 #                  This is CANNOT-DETERMINE. It is never folded into OK.
 #     OBSOLETE   — resolves and matches, but the term is deprecated (warning)
 #     OK         — written label matches the current ontology label, or an
@@ -30,7 +32,7 @@
 #   2  usage / environment error (no python3, bad path, bad option)
 #   3  EMPTY SCAN — zero pairs found. UNKNOWABLE, not clean.
 #   4  no MISMATCH but at least one UNRESOLVED — CANNOT-DETERMINE
-#      (--tolerate-unresolved downgrades 4 to 0; the pairs are still printed
+#      (--tolerate-unresolved only forgives lookup failures; pairs still appear
 #       as UNRESOLVED, they are never reprinted or recounted as OK)
 #
 # FAIL-CLOSED
@@ -52,7 +54,7 @@ set -uo pipefail
 # SIGPIPE, and under `pipefail` a genuine match reads as a failure. That bug
 # has been made and fixed more than once. Write to a file, then scan the file.
 
-VERSION="1.3.0"
+VERSION="1.4.0"
 
 usage() {
   cat >&2 <<'USAGE'
@@ -67,8 +69,9 @@ options:
                           a 4th column reading `obsolete` sets the term's OLS4 is_obsolete flag
                           instead of the network. Hermetic; used by the selftest.
   --no-network            make every lookup fail. Proves fail-closed behaviour.
-  --tolerate-unresolved   downgrade exit 4 to 0. UNRESOLVED pairs are still
-                          printed and counted as UNRESOLVED.
+  --tolerate-unresolved   allow unresolved lookups (exit 0, still reported).
+                          An unread file value (reason=value-not-read)
+                          still gives exit 4 unless a mismatch takes precedence.
   --timeout <seconds>     per-request timeout (default 25)
   --version               print version and exit
   -h, --help              this text
@@ -184,6 +187,7 @@ CURIE_PREFIX_ALIAS = {"SCTID": "SNOMED", "NCBITAXON": "NCBITaxon"}
 FILE_EXTS = (".java", ".rst", ".yaml", ".yml", ".json", ".md", ".txt", ".py",
              ".proto", ".kt", ".ts", ".js", ".rs", ".tsx", ".jsx", ".mjs", ".cjs",
              ".mts", ".cts", ".mdx", ".markdown")
+YAML_EXTS = (".yaml", ".yml")   # matched in any letter case; the others are not
 SKIP_DIRS = {".git", "target", "build", "node_modules", ".gradle", ".idea",
              "__pycache__", ".mvn", "dist", "venv", ".venv"}
 
@@ -198,38 +202,107 @@ RE_SETIDLBL = re.compile(r'setId\(\s*"(' + CURIE_RE + r')"\s*\)'
 # The key may be the first of a list item:  - id: "NCIT:C5189". That is the
 # commonest YAML layout, and it was not read at all until a real file showed it
 # (one public knowledge graph's source: 32,783 `- id:` lines against 225 plain ones).
-RE_YAML_ID  = re.compile(r'^\s*(?:-\s+)?["\']?id["\']?\s*:\s*["\']?(' + CURIE_RE + r')["\']?\s*,?\s*$')
+RE_YAML_ID  = re.compile(r'^\s*(?:-\s+)?["\']?id["\']?\s*:\s*["\']?(' + CURIE_RE + r')["\']?\s*[}\]]?\s*,?\s*(?:#.*)?$')
 RE_YAML_LBL = re.compile(r'^\s*(?:-\s+)?["\']?label["\']?\s*:\s*(.*?)\s*$')
 RE_YAML_NAME = re.compile(r'^\s*(?:-\s+)?["\']?name["\']?\s*:\s*(.*?)\s*$')
 RE_YAML_ITEM_KEY = re.compile(r'^(\s*)-(\s+)["\']?[A-Za-z_][A-Za-z0-9_\-]*["\']?\s*:(?:\s|$)')
-_YAML_DQ = re.compile(r'"((?:[^"\\]|\\.)*)"\s*,?\s*(?:#.*)?')
-_YAML_SQ = re.compile(r"'((?:[^']|'')*)'\s*,?\s*(?:#.*)?")
+# A YAML document marker: `---` or `...` followed by a space or the end of the
+# line (`--- # note`, `--- !tag`).
+RE_YAML_DOC = re.compile(r"(?:---|\.\.\.)(?:\s|$)")
+# A quoted value may end a flow collection, optionally followed by a comma.
+_YAML_QUOTE_TAIL = r'\s*[}\]]?\s*,?\s*(?:#.*)?'
+_YAML_DQ = re.compile(r'"((?:[^"\\]|\\.)*)"' + _YAML_QUOTE_TAIL)
+_YAML_SQ = re.compile(r"'((?:[^']|'')*)'" + _YAML_QUOTE_TAIL)
+_YAML_DQ_CLOSES = re.compile(r'"(?:[^"\\]|\\.)*"')   # opens and closes on one line
+_YAML_DQ_TAIL = re.compile(_YAML_QUOTE_TAIL)
+_YAML_COMMENT = re.compile(r"(?:^|\s+)#.*$")             # in a plain value
+_YAML_BLOCK = re.compile(r"[|>][+\-0-9]*(?:\s+#.*)?")     # `|` and `>-`: the value is below
+class Unread:
+    """A value that was written and could not be read as YAML reads it: `raw` is
+    what stands on its first line. It is never judged; its pair is UNRESOLVED."""
+    def __init__(self, raw):
+        self.raw = raw
+
+
+UNREAD_PAIRS = []   # (curie, the value's first line, relpath, lineno)
 _YAML_ESC = re.compile(r'\\(?:u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8})|x([0-9A-Fa-f]{2})|(.))')
-_YAML_ESC_CHAR = {"n": "\n", "t": "\t", "r": "\r", "0": "\0", " ": " ", "/": "/", '"': '"', "\\": "\\", "_": "\u00a0"}
+# Every one-character escape of YAML 1.2 (section 5.7); the second "\t" key is a
+# backslash before a real tab.
+_YAML_ESC_CHAR = {"0": "\0", "a": "\a", "b": "\b", "t": "\t", "\t": "\t", "n": "\n",
+                  "v": "\v", "f": "\f", "r": "\r", "e": "\x1b", " ": " ", '"': '"',
+                  "/": "/", "\\": "\\", "N": "\u0085", "_": "\u00a0",
+                  "L": "\u2028", "P": "\u2029"}
+
+
+def _yaml_unescape(e):
+    """The text one _YAML_ESC match stands for; an unknown escape is left as written."""
+    code = e.group(1) or e.group(2) or e.group(3)
+    if code:
+        try:
+            return chr(int(code, 16))
+        except (ValueError, OverflowError):
+            return e.group(0)
+    return _YAML_ESC_CHAR.get(e.group(4), e.group(0))
 
 
 def _yaml_scalar(v):
     """The value written after `key:`, as YAML reads it for the three plain cases.
     A double-quoted scalar loses its quotes and has its escapes decoded (\\u03B1
     is one character, not six); a single-quoted one loses its quotes and reads ''
-    as one apostrophe; a comment after either is not part of the value. Anything
-    else is left as the reader always left it: one stray quote and a trailing
-    comma removed, nothing more."""
+    as one apostrophe; a comment after either is not part of the value. A plain
+    one ends where a comment starts (a `#` after a blank), and loses a trailing
+    quote and comma as the reader always did. The caller has already set apart a
+    quoted value that does not end with its closing quote."""
     m = _YAML_DQ.fullmatch(v)
     if m:
-        def one(e):
-            code = e.group(1) or e.group(2) or e.group(3)
-            if code:
-                try:
-                    return chr(int(code, 16))
-                except (ValueError, OverflowError):
-                    return e.group(0)
-            return _YAML_ESC_CHAR.get(e.group(4), e.group(0))
-        return _YAML_ESC.sub(one, m.group(1))
+        return _YAML_ESC.sub(_yaml_unescape, m.group(1))
     m = _YAML_SQ.fullmatch(v)
     if m:
         return m.group(1).replace("''", "'")
-    return re.sub(r'^["\']?(.*?)["\']?\s*,?\s*$', r"\1", v)
+    v = _YAML_COMMENT.sub("", v)
+    return re.sub(r'^(.*?)["\']?\s*,?\s*$', r"\1", v)
+
+
+def _yaml_dq_lines(lines, j, col, ind):
+    """A double-quoted value that does not close on the line it starts on, read
+    to its closing quote and folded as YAML folds it: a line break becomes a
+    space, each empty line a newline, and a backslash at the end of a line joins
+    the two. lines[j][col] is the opening quote; `ind` is the column of its key.
+    -> the value, or None: no closing quote, a line that is not indented past
+    the key (so another key or document), or more text after the quote."""
+    out, keep = [], 0       # out[:keep] is what trimming before a break leaves
+    line, i = lines[j], col + 1
+    while True:
+        joined = False
+        while i < len(line):
+            ch = line[i]
+            if ch == '"':
+                return "".join(out) if _YAML_DQ_TAIL.fullmatch(line, i + 1) else None
+            if ch == "\\":
+                e = _YAML_ESC.match(line, i)
+                if not e:           # nothing after it: an escaped line break
+                    joined = True
+                    break
+                out.append(_yaml_unescape(e))
+                i, keep = e.end(), len(out)
+                continue
+            out.append(ch)
+            if ch not in " \t":
+                keep = len(out)
+            i += 1
+        if not joined:
+            del out[keep:]
+        empty, j = 0, j + 1
+        while j < len(lines) and not lines[j].strip(" \t"):
+            empty, j = empty + 1, j + 1
+        if j >= len(lines):
+            return None
+        line = lines[j]
+        if len(line) - len(line.lstrip(" ")) <= ind:
+            return None
+        out.append("\n" * empty if empty else "" if joined else " ")
+        keep = len(out)
+        i = len(line) - len(line.lstrip(" \t"))
 
 
 def _yaml_key_col(line):
@@ -243,23 +316,233 @@ def _yaml_key_col(line):
     return len(line) - len(line.lstrip()), False
 
 
-def _yaml_sibling(lines, idx, rx):
+def _yaml_continues(lines, j, ind, depths):
+    """Is the next line that holds anything, other than a comment, indented past
+    the key column `ind`? Then the value of the key at lines[j] goes on there."""
+    for k in range(j + 1, len(lines)):
+        line = lines[k]
+        text = line.strip()
+        if text and not text.startswith("#"):
+            if depths is not None and text.startswith(("}", "]")) and depths[k][1] < depths[j][0]:
+                return False  # an indented closer ends this key's mapping
+            return len(line) - len(line.lstrip(" ")) > ind
+    return False
+
+
+# Skip plain text in one jump. In flow style even brackets embedded in
+# plain text are structural. Apostrophes are not.
+_YAML_FLOW_TOKEN = re.compile(r"[][{},]|:(?=\s|$)|(?<!\S)#")
+# An anchor or a tag in front of a value; the value itself comes after it.
+_YAML_PROPERTY = re.compile(r"(?:!<[^>\s]*>|![^\s,\[\]{}]*|&[^\s,\[\]{}]+)(?=[\s,\]}]|$)")
+_YAML_BLOCK_TOKEN = re.compile(r":(?=\s|$)|(?<!\S)#")
+
+
+def _yaml_depths(lines, yaml_file, rel):
+    """Index entry, minimum and exit depth, plus lines starting inside text."""
+    def warn(text):
+        # Most prose holds no record: a warning there would bury the ones that count.
+        if any(RE_YAML_ID.match(line) for line in lines):
+            print(f"{rel}: {text}", file=sys.stderr)
+
+    def fallback(reason):
+        warn(f"{reason}, using legacy YAML sibling search")
+        return None
+
+    rows = []
+    doc_start = 0
+    depth = 0
+    quote = block = plain = None
+    owner = None        # column of a key or dash whose value starts on a later line
+    for line in lines:
+        content = line.lstrip(" ")
+        indent = len(line) - len(content)
+        if content.startswith("\t"):
+            return fallback("tab in indentation")
+        if RE_YAML_DOC.match(line if yaml_file else content):
+            if quote:
+                return fallback("unclosed quote")
+            if depth:
+                # Searches never cross a marker. Retry just the unfinished
+                # document so a literal bracket in the next one stays text.
+                warn("unclosed flow collection at document marker, "
+                     "using legacy YAML sibling search for preceding document")
+                rows[doc_start:] = [(0, 0, 0, True)] * (len(rows) - doc_start)
+            doc_start = len(rows)
+            depth = 0
+            block = plain = owner = None
+            if not content[3:].strip() or content[3:].lstrip().startswith("#"):
+                rows.append((0, 0, 0, False))
+                continue
+        if block is not None:
+            if not content or indent > block:
+                rows.append((depth, depth, depth, True))
+                continue
+            block = None
+
+        start = low = depth
+        continued = bool(quote)
+        i = indent
+        # A plain scalar can wrap across blank lines. In block style it
+        # must stay deeper than its key or dash. Flow delimiters, not
+        # indentation, separate flow values. Comments end either kind.
+        if not content:
+            rows.append((start, low, depth, continued))
+            continue
+        value = plain is None or (not depth and indent <= plain)
+        base = indent if value else plain
+        if value and owner is not None and indent > owner:
+            base = owner    # it wraps below its key, not below its own first line
+        plain = None
+        while i < len(line):
+            if quote:
+                ch = line[i]
+                i += 1
+                if quote == '"' and ch == '\\':
+                    i += 1
+                elif ch == quote:
+                    if quote == "'" and line.startswith("'", i):
+                        i += 1
+                    else:
+                        quote = None
+                        value = False
+                        if depth and line.startswith(":", i):
+                            i += 1  # JSON-style quoted key without a space
+                            value = True
+                continue
+            ch = line[i]
+            if ch.isspace():
+                i += 1
+                continue
+            if ch == "#" and (not i or line[i-1].isspace()):
+                break
+            if value and _YAML_PROPERTY.match(line, i):
+                i = _YAML_PROPERTY.match(line, i).end()
+                continue
+            if value and ch in "'\"":
+                quote = ch
+            elif value and ch == "-" and (i + 1 == len(line) or line[i+1].isspace()):
+                base = i  # a plain list item wraps below the dash
+            elif value and not depth and ch in "|>" and _YAML_BLOCK.fullmatch(line[i:].rstrip()):
+                block = base        # the sign can stand alone, below its key
+                break
+            elif (value or depth) and ch in "[{":
+                depth += 1
+                value = True
+            elif ch in "]}" and (depth or value or i > indent):
+                if not depth:
+                    return fallback("unexpected flow closer")
+                depth -= 1
+                low = min(low, depth)
+                value = False
+            else:
+                token = (_YAML_FLOW_TOKEN if depth else _YAML_BLOCK_TOKEN).search(line, i)
+                if not token:
+                    plain = base
+                    break
+                if token[0] == "#":
+                    break
+                if not depth and token[0] == ":":
+                    # In "- key: text" the next key is deeper than the dash.
+                    base = _yaml_key_col(line)[0] if content.startswith("-") else indent
+                value = token[0] in ":,"
+                i = token.start() + int(value)
+                continue
+            i += 1
+        if not content.startswith("#"):
+            said = re.sub(r"\s#.*$", "", line).rstrip()
+            words = said.split()
+            if words and all(map(_YAML_PROPERTY.fullmatch, words)):
+                rows.append((start, low, depth, continued))
+                continue                    # the owner still waits for its value
+            while words and _YAML_PROPERTY.fullmatch(words[-1]):
+                said = said[:said.rindex(words.pop())].rstrip()
+            owner = None
+            if not depth and said.endswith(":"):
+                owner = _yaml_key_col(line)[0]
+            elif not depth and said.endswith("-") and not said.strip("- "):
+                owner = len(said) - 1       # "-", or the last of "- -"
+        rows.append((start, low, depth, continued))
+    if quote:
+        return fallback("unclosed quote")
+    if depth:
+        return fallback("unclosed flow collection")
+    return rows
+
+
+def _yaml_candidates(lines, idx, ind, direction, yaml_file, depths):
+    """Walk within the id's mapping. A closer can share a line with a key,
+    so going forward test the previous line before crossing to the next."""
+    if depths is not None:
+        level = depths[idx][0]
+    else:
+        nested = 0
+    end = len(lines) if direction == 1 else -1
+    for j in range(idx + direction, end, direction):
+        cand = lines[j]
+        if RE_YAML_DOC.match(cand if yaml_file else cand.lstrip()):
+            break
+        if depths is not None:
+            start, low, _, continued = depths[j]
+            if direction == 1:
+                if depths[j-1][1] < level or start < level:
+                    break
+            elif low < level:
+                break
+            if start > level or continued:
+                continue
+        content = cand.lstrip()
+        if not content or content.startswith("#"):
+            continue
+        if len(cand) - len(content) > ind:
+            continue
+        if cand.startswith("- ", ind) and not cand[:ind].strip():
+            continue  # indentless sequence under a peer key
+        if depths is not None:
+            if content.startswith(("{", "[")):
+                break
+        else:
+            # Legacy fallback for files the depth pass could not follow.
+            # The line without quoted text and comment: only real brackets are left.
+            body = re.sub(r"""(?<!\w)(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*')""", '""', cand.lstrip())
+            body = re.sub(r"\s+#.*$", "", body).rstrip()
+            if body.startswith(("}", "]")):
+                # A `]` or `}` at the key's column ends a VALUE when its opener
+                # is a peer line: seen already going down, still above going up.
+                if "{" in body or "[" in body:
+                    break                   # one collection closes, the next opens
+                if direction == 1:
+                    if not nested:
+                        break               # our own mapping closes
+                    nested -= 1
+                else:
+                    nested += 1
+                continue
+            if body.startswith(("{", "[")):
+                break                       # another flow collection
+            if sum(map(body.count, "{[")) > sum(map(body.count, "}]")):
+                nested += direction         # this line opens such a value
+        yield j
+
+
+def _yaml_sibling(lines, idx, rx, yaml_file, depths):
     """The value of the key `rx` reads, in the SAME mapping as the `id:` at
     lines[idx]: at the same key column, within 3 lines, after it first and then
-    before it. Stops at another `id:`, at a line that starts another list item,
-    and at any line at a different column. An `id:` that opens a list item is
-    its first key, so nothing above it belongs to it."""
+    before it. Count only peer lines, skipping comments, blanks and deeper
+    values, and the closing line of a value written over several lines. Stop
+    at another id, list item, flow collection or shallower column. An id opening
+    a list item cannot have a sibling above it. Stop at a document
+    marker: in a YAML file only one at the start of the line, elsewhere at any
+    indentation, because a YAML block quoted in .rst or Markdown is indented.
+    -> the value, None if there is none, or an Unread."""
     ind, opens = _yaml_key_col(lines[idx])
+    if depths is not None and depths[idx][3]:
+        # Prose and literal examples can contain complete YAML records.
+        depths = None
     for direction in ((1,) if opens else (1, -1)):
-        for step in range(1, 4):
-            j = idx + direction * step
-            if not (0 <= j < len(lines)):
-                break
+        remaining = 3
+        for j in _yaml_candidates(lines, idx, ind, direction, yaml_file, depths):
             cand = lines[j]
-            if not cand.strip():
-                continue
-            if cand.strip() in ("---", "..."):
-                break                       # another YAML document
+            remaining -= 1
             c_ind, c_opens = _yaml_key_col(cand)
             if c_ind != ind or RE_YAML_ID.match(cand):
                 break
@@ -267,11 +550,27 @@ def _yaml_sibling(lines, idx, rx):
                 break                       # the next list item: another mapping
             m = rx.match(cand)
             if m:
-                v = _yaml_scalar(m.group(1)).strip()
+                v = m.group(1)
+                if v.startswith('"') and not _YAML_DQ_CLOSES.match(v):
+                    whole = _yaml_dq_lines(lines, j, m.start(1), ind)
+                    if whole is None:
+                        return Unread(v)    # never judge the part that was read
+                    v = whole
+                elif v.startswith('"') and not _YAML_DQ.fullmatch(v):
+                    return Unread(v)        # more text after the closing quote
+                elif v.startswith("'") and not _YAML_SQ.fullmatch(v):
+                    return Unread(v)        # not closed here, or more text after it
+                elif _YAML_BLOCK.fullmatch(v):
+                    return Unread(v)        # a block value: not read
+                elif not v.startswith(('"', "'")) and _yaml_continues(lines, j, ind, depths):
+                    return Unread(v)        # a plain value that goes on, or starts, below
+                else:
+                    v = _yaml_scalar(v)
+                v = v.strip()
                 if v:
                     return v
-            if c_opens:
-                break                       # going up: this was the item's first key
+            if c_opens or not remaining:
+                break
     return None
 # `label` shaped like a Biolink category: one CamelCase word ("Drug", "BiologicalProcess").
 RE_CATEGORY = re.compile(r"[A-Z][a-z0-9]*(?:[A-Z][a-z0-9]*)*")
@@ -283,14 +582,35 @@ def norm(s):
     return re.sub(r"[^a-z0-9]", "", (s or "").lower())
 
 
+COMPONENT_EXTS = (".html", ".vue", ".svelte")
+SKIPPED_FILES = []
 SKIPPED_DIRS = []      # (path relative to its scan root, count of files of a type we read)
 LABEL_DEFERRED = [0]   # times a category-shaped `label` gave way to the `name` beside it
 
 
-def _count_readable(top):
+def _is_yaml(name):
+    return name.lower().endswith(YAML_EXTS)
+
+
+def _is_read(name):
+    return name.endswith(FILE_EXTS) or _is_yaml(name)
+
+
+def _skip_component(base, path):
+    if not path.lower().endswith(COMPONENT_EXTS):
+        return False
+    SKIPPED_FILES.append(os.path.relpath(path, base))
+    return True
+
+
+def _count_readable(top, base):
     n = 0
     for _dp, _dn, fns in os.walk(top):
-        n += sum(1 for f in fns if f.endswith(FILE_EXTS))
+        for f in sorted(fns):
+            if _is_read(f):
+                n += 1
+            elif f.lower().endswith(COMPONENT_EXTS):
+                _skip_component(base, os.path.join(_dp, f))
     return n
 
 
@@ -298,7 +618,9 @@ def iter_files(roots):
     seen = []
     for root in roots:
         if os.path.isfile(root):
-            seen.append((os.path.dirname(os.path.abspath(root)) or ".", root))
+            base = os.path.dirname(os.path.abspath(root))
+            if not _skip_component(base, root):
+                seen.append((base, root))
             continue
         base = os.path.abspath(root)
         for dirpath, dirnames, filenames in os.walk(base):
@@ -306,12 +628,12 @@ def iter_files(roots):
             # can say when it holds files of a type this tool reads (a project
             # may publish its data under build/).
             for d in sorted(d for d in dirnames if d in SKIP_DIRS):
-                n = _count_readable(os.path.join(dirpath, d))
+                n = _count_readable(os.path.join(dirpath, d), base)
                 if n:
                     SKIPPED_DIRS.append((os.path.relpath(os.path.join(dirpath, d), base), n))
             dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
             for fn in sorted(filenames):
-                if fn.endswith(FILE_EXTS):
+                if not _skip_component(base, os.path.join(dirpath, fn)) and _is_read(fn):
                     seen.append((base, os.path.join(dirpath, fn)))
     return seen
 
@@ -380,9 +702,13 @@ RS_CURIE_RE = r"[A-Za-z][A-Za-z0-9]*:[A-Za-z0-9][A-Za-z0-9\.\-]*"
 # with every other literal's, so an identifier inside one is counted (see the
 # accounting pass at the end of extract_rust).
 #
-# Code inside comments is still read, as the other extractors do. Each comment
-# is its own context: its strings pair only with each other, and a comment
-# between two arguments is blank space to the code around it.
+# Code inside comments is still read, as the other extractors do. Each block,
+# run of comment-only lines or trailing comment has its own context.
+# A comment between two arguments is blank space to the surrounding code.
+# LIMITS, in commented-out structs over several lines: the pair is not read, and
+# the id is counted as NOT checked, when the lines are commented twice (`// //`,
+# or `//` inside `///`), or when prose with a lone brace stands between the id
+# and its label.
 #
 # FAIL-LOUD ON LOST SYNC. A quote with no closing quote used to cost one line.
 # A lexer that guesses wrong can cost the rest of the file, so an unterminated
@@ -407,6 +733,7 @@ _RS_UNDERSCORE = re.compile(r"(?<![A-Za-z0-9])([A-Za-z]+)_(\d[A-Za-z0-9]*)")
 _RS_EXACT_PREFIX = None     # filled on first use: PREFIX_ONTOLOGY keys in their written spelling
 _RS_PLAIN = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"', re.S)
 _RS_COLON = re.compile(r"[ \t\r\n]*:[ \t\r\n]*")
+_RS_WS_LINE = re.compile(r"[ \t]*")
 _RS_WS = re.compile(r"[ \t\r\n]*")
 _RS_LABEL_KEYS = frozenset(("label", "name", "term", "title", "text", "description", "rdfs:label", "preferredlabel"))
 _RS_RAWOPEN = re.compile(r'(#*)"')
@@ -444,16 +771,34 @@ def _rs_lex(text, rel="?"):
         while i < end:
             ch = text[i]
             if mode == "code" and text.startswith("//", i):
-                j = text.find("\n", i, end)
-                j = end if j < 0 else j
+                start = text.rfind("\n", 0, i) + 1
+                standalone = not text[start:i].strip()
                 ctx_counter[0] += 1
-                spans.append((i, j))
-                scan(i + 2, j, "line", ctx_counter[0])
+                c = ctx_counter[0]
+                # Scan quotes one line at a time, but share the pairing context.
+                while True:
+                    j = text.find("\n", i, end)
+                    j = end if j < 0 else j
+                    body = i + 2
+                    if body < j and text[body] in "/!":
+                        body += 1
+                    scan(body, j, "line", c)
+                    if not standalone or j == end:
+                        break
+                    i = _RS_WS_LINE.match(text, j + 1, end).end()
+                    if not text.startswith("//", i):
+                        break
+                spans.append((start if standalone else i, j))
                 i = j
                 continue
-            if mode != "line" and text.startswith("/*", i):
+            if mode == "line" and text.startswith("//", i):
+                # A diagnostic or disabled field behind commented-out code.
+                ctx_counter[0] += 1
+                scan(i + 2, end, "tail", ctx_counter[0])
+                return
+            if text.startswith("/*", i):
                 j, closed = block_end(i, end)
-                if not closed:
+                if not closed and mode in ("code", "block"):
                     warn(i, "block comment never closes")
                 ctx_counter[0] += 1
                 c = ctx_counter[0]
@@ -471,6 +816,7 @@ def _rs_lex(text, rel="?"):
                         i = j + 1
                         continue
                 elif i + 2 < end and text[i + 1] != "\n" and text[i + 2] == "'":
+                    lits.append((i, i + 3))
                     i += 3
                     continue
                 i += 1          # a lifetime / label: only the quote itself
@@ -526,7 +872,9 @@ def _rs_lex(text, rel="?"):
                                 # than retry from every quote (quadratic on pasted
                                 # escaped JSON).
                                 break
-                            val = _rs_unescape(mm.group(0)[1:-1])
+                            # Embedded quotes delimit candidates, but Rust
+                            # continuations have no meaning inside a raw literal.
+                            val = mm.group(0)[1:-1]
                             colon = _RS_COLON.match(text, mm.end(), j)
                             if colon:
                                 # A JSON key is a name, not a label. It is blanked
@@ -575,11 +923,14 @@ def _rs_lex(text, rel="?"):
 _RS_WRAP = r'(?:&\s*)?(?:(?:Some|String::from)\s*\(\s*)?'
 _RS_TAIL = r'(?:\s*\.\s*(?:to_string|to_owned|into)\(\s*\))?\s*\)?'
 # What may sit between two literals for them to count as ADJACENT ARGUMENTS:
-# an optional .to_string(), an optional closing paren of Some(..), one comma,
+# a conversion, .parse().unwrap() or ).as_str(), an optional closing paren of Some(..), one comma,
 # an optional Some( / String::from( / & opener. Nothing else -- not a field
 # name, not `).expect(`, not the `), (` between two tuples. That last one is
 # what stops a label being borrowed from the neighbouring tuple.
-RE_RS_BETWEEN = re.compile(_RS_TAIL + r'\s*,\s*' + _RS_WRAP + r'\Z')
+_RS_PARSE = r'\s*\.\s*parse\(\s*\)\s*\.\s*unwrap\(\s*\)'
+_RS_AS_STR = r'\s*\)\s*\.\s*as_str\(\s*\)'
+RE_RS_BETWEEN = re.compile('(?:' + '|'.join((_RS_TAIL, _RS_PARSE, _RS_AS_STR)) + ')'
+                           + r'\s*,\s*' + _RS_WRAP + r'\Z')
 RE_RS_FIELD_ID = re.compile(
     r'(?<![A-Za-z0-9_])([A-Za-z0-9_]*?)_?id\s*:\s*' + _RS_WRAP + r'"(' + RS_CURIE_RE + r')"')
 
@@ -591,8 +942,7 @@ def _rs_label_ok(s):
 
 def _rs_inline_span(line, pos):
     """(open, close) of the innermost { .. } around `pos` that both opens and
-    closes on this line, or None. Braces are counted as characters, so a brace
-    inside a string literal can mislead it; that is a stated limit."""
+    closes on this line, or None. Literal contents have been masked."""
     depth, start = 0, None
     for i in range(pos, -1, -1):
         ch = line[i]
@@ -617,10 +967,10 @@ def _rs_inline_span(line, pos):
     return None
 
 
-def _rs_blank_inline(s):
+def _rs_blank_inline(s, shape):
     """`s` with every balanced { .. } on the line replaced by spaces."""
     out, stack = list(s), []
-    for i, ch in enumerate(s):
+    for i, ch in enumerate(shape):
         if ch == "{":
             stack.append(i)
         elif ch == "}" and stack:
@@ -710,12 +1060,17 @@ def extract_rust(text, rel, out):
     toks, spans, kspans, lits, lost_at = _rs_lex(text, rel)
     # Gaps between code tokens are read from the text with comments blanked, so
     # `"HP:1", /* note */ "Seizure"` is two adjacent arguments. Inside one
-    # comment the raw text is used (its own commas are real).
+    # comment only decoration is blanked, keeping offsets and commas intact.
+    decorated = list(text)
     blank = list(text)
     for a, b in spans:
+        prefix = r"(?m)^[ \t]*\*(?=[ \t])" if text.startswith("/*", a) else r"(?m)^[ \t]*//[/!]?"
+        for mark in re.finditer(prefix, text[a:b]):
+            decorated[a + mark.start():a + mark.end()] = " " * len(mark[0])
         for k in range(a, b):
-            if blank[k] != "\n":
+            if not blank[k].isspace():
                 blank[k] = " "
+    decorated = "".join(decorated)
     blank = "".join(blank)
     # Inside a raw JSON blob only the KEYS (and their colons) are blanked, never
     # the surrounding comment: a blob in a commented-out line keeps its commas.
@@ -726,10 +1081,55 @@ def extract_rust(text, rel, out):
                 keyblank[k] = " "
     keyblank = "".join(keyblank)
 
+    # Keep offsets and line breaks, but only code delimiters have structure.
+    shape = list(blank)
+    comment_shape = list(decorated)
+    for a, b in lits:
+        for k in range(a, b):
+            if text[k] in "{}[](),!=>":
+                shape[k] = comment_shape[k] = " "
+    comment_shape = "".join(comment_shape)
+    shape = "".join(shape)
+    # An assertion's direct arguments include diagnostic text, so their commas
+    # separate, all but the first comma of assert_eq!, which sits between the
+    # two values compared. Nested calls have their own commas. A map's arrows
+    # pair only within one entry.
+    boundaries, arrows = set(), set()
+    macro_marks = re.compile(r"\b(assert_eq|assert|hashmap)\s*!\s*[(\[{]|=>|[][(){},]")
+
+    def mark_commas(source, start, end):
+        # Each comment context starts with an independent macro stack.
+        stack = []
+        for m in macro_marks.finditer(source, start, end):
+            symbol = m[0][-1]
+            if symbol in "([{":
+                stack.append([m[1], 0])         # [macro or None, direct commas so far]
+            elif stack and symbol in ")]}":
+                stack.pop()
+            elif stack and stack[-1][0]:
+                macro = stack[-1]
+                if symbol == ",":
+                    macro[1] += 1
+                    if macro != ["assert_eq", 1]:
+                        boundaries.add(m.start())
+                elif macro[0] == "hashmap":
+                    arrows.add(m.start())
+
+    mark_commas(shape, 0, len(shape))
+    for a, b in spans:
+        mark_commas(comment_shape, a, b)
+
     def adjacent(i, j):
         c = toks[i][3]
-        src = text if c > 0 else (keyblank if c < 0 else blank)
-        return RE_RS_BETWEEN.match(src[toks[i][1]:toks[j][0]]) is not None
+        src = decorated if c > 0 else (keyblank if c < 0 else blank)
+        a, b = toks[i][1], toks[j][0]
+        gap = src[a:b]
+        if c >= 0:
+            if gap.strip() == "=>":
+                return src.find("=>", a, b) in arrows
+            if src.find(",", a, b) in boundaries:
+                return False
+        return RE_RS_BETWEEN.match(gap) is not None
 
     # A CHAIN is a maximal run of adjacent literals: one argument list, one
     # tuple, one flat array. Order is decided per chain, never per file. Code
@@ -790,13 +1190,58 @@ def extract_rust(text, rel, out):
                 out.append((vals[k], prv, rel, line_no, None))
                 paired_off.add(toks[chain[k]][0])
 
+    # Nested comments share the outer field text, but their literals have
+    # distinct lexer contexts. Compare the positions of the opening quotes.
+    literal_context = {t[0]: t[3] for t in toks}
     field_off = set()       # offset, in the text, of each identifier the struct-field reader paired
-    lines = text.splitlines()
-    line_at, _o = [], 0     # where each of those lines starts, by the same splitting
-    for _l in text.splitlines(keepends=True):
-        line_at.append(_o)
-        _o += len(_l)
-    for idx, line in enumerate(lines):
+    # Field searches, including neighbouring lines, stay in one context.
+    # Preserve commented examples without lending their fields to live code.
+    # A leading block comment occupies columns but is not indentation.
+    # Only \n ends a line, as in lineno(): splitlines() also splits at a form
+    # feed or U+2028, and every later row would be compared with another one.
+    def rows(source):
+        return [row.rstrip("\r") for row in source.split("\n")]
+
+    indents = [len(row) - len(row.lstrip()) for row in rows(text)]
+
+    def field_lines():
+        def context(source, structure, start):
+            lines = rows(source)
+            shapes = rows(structure)
+            # A line can close one struct and open the next. Track the
+            # enclosing opener across line breaks, even at equal indentation.
+            offsets, owners, braces = [], [], [None]
+            for j, row in enumerate(shapes):
+                columns, scopes = [0], [braces[-1]]
+                for mark in re.finditer(r"[{}]", row):
+                    if mark[0] == "{":
+                        braces.append((j, mark.start()))
+                    elif len(braces) > 1:
+                        braces.pop()
+                    columns.append(mark.end())
+                    scopes.append(braces[-1])
+                owners.append((columns, scopes))
+
+            def owner(j, column):
+                positions, scopes = owners[j]
+                return scopes[bisect.bisect_right(positions, column) - 1]
+
+            for row in source.split("\n"):
+                offsets.append(start)
+                start += len(row) + 1
+            for idx, line in enumerate(lines):
+                if "id" in line:
+                    yield lines, shapes, idx, offsets, owner
+
+        yield from context(blank, shape, 0)
+        for a, b in spans:
+            if text.find("id", a, b) >= 0:
+                comment = decorated[a:b]
+                yield from context(comment, comment_shape[a:b], a)
+
+    for lines, shapes, idx, offsets, owner in field_lines():
+        line_at = offsets[idx]
+        line = lines[idx]
         for m in RE_RS_FIELD_ID.finditer(line):
             stem, curie = m.group(1), m.group(2)
             pat = re.escape(stem) + (r'_?' if stem else r'')
@@ -804,25 +1249,34 @@ def extract_rust(text, rel, out):
                             + r'"((?:[^"\\]|\\.)*)"')
             rx_lead_id = re.compile(r'(?:pub\s+)?' + pat + r'id\s*:')
 
-            def label_in(s):
-                ml = rx.search(s)
-                if ml and _rs_label_ok(_rs_unescape(ml.group(1))):
-                    return _rs_unescape(ml.group(1)).strip()
+            original = lineno(line_at) - 1
+            id_context = literal_context.get(line_at + m.start(2) - 1)
+
+            def label_in(s, j, offset=0):
+                for ml in rx.finditer(s):
+                    if owner(j, offset + ml.start()) != owner(idx, m.start()):
+                        continue
+                    if literal_context.get(offsets[j] + offset + ml.start(1) - 1) != id_context:
+                        continue
+                    label = _rs_unescape(ml.group(1))
+                    if _rs_label_ok(label):
+                        return label.strip()
                 return None
 
             found = None
-            span = _rs_inline_span(line, m.start())
+            span = _rs_inline_span(shapes[idx], m.start())
             if span is not None:
                 # An inline struct -- `Ref { id: "..", label: ".." }`, opened and
                 # closed on this line -- keeps its fields to itself. It never
                 # looks at another line, and structs nested inside it are
                 # blanked so their labels are not read as its own.
                 inner = line[span[0] + 1:span[1]]
-                found = label_in(_rs_blank_inline(inner))
+                found = label_in(_rs_blank_inline(inner, shapes[idx][span[0] + 1:span[1]]),
+                                 idx, span[0] + 1)
             else:
-                found = label_in(_rs_blank_inline(line))
+                found = label_in(_rs_blank_inline(line, shapes[idx]), idx)
                 if found is None:
-                    ind = len(line) - len(line.lstrip())
+                    ind = indents[original]
                     for direction in (1, -1):
                         for step in range(1, 4):
                             j = idx + direction * step
@@ -831,11 +1285,11 @@ def extract_rust(text, rel, out):
                             cand = lines[j]
                             if not cand.strip():
                                 continue
-                            if len(cand) - len(cand.lstrip()) != ind:
+                            if indents[original + j - idx] != ind:
                                 break
                             # Inline structs on a neighbouring line are blanked
                             # first: neither their label nor their id is ours.
-                            flat = _rs_blank_inline(cand)
+                            flat = _rs_blank_inline(cand, shapes[j])
                             # A line that LEADS with an id of the same stem is a
                             # sibling and owns what follows. An id nested inside
                             # an inline struct further along the line is not a
@@ -844,14 +1298,14 @@ def extract_rust(text, rel, out):
                             # mismatch reported clean. Found in review too.
                             if rx_lead_id.match(flat.lstrip()):
                                 break
-                            found = label_in(flat)
+                            found = label_in(flat, j)
                             if found:
                                 break
                         if found:
                             break
             if found:
-                out.append((curie, found, rel, idx + 1, None))
-                field_off.add(line_at[idx] + m.start(2))
+                out.append((curie, found, rel, lineno(line_at), None))
+                field_off.add(line_at + m.start(2))
 
     # ── ACCOUNTING, one pass, by position ──────────────────────────────────────
     # Every identifier with a known prefix that sits inside ANY string literal
@@ -867,8 +1321,8 @@ def extract_rust(text, rel, out):
     # readers tokenise, and is paired only by an exact positional match. A shape
     # nobody has thought of yet is therefore counted, not dropped.
     #
-    # Not found, because the text does not contain it as written: an identifier
-    # split across two lines; one glued to a letter or digit before it.
+    # Whole ordinary string tokens also cover identifiers split by a
+    # continuation. A bare line break or a leading letter still hides an id.
     # Where the lexer lost its place, everything after that point is searched.
     regions = lits + spans
     if lost_at is not None:
@@ -894,29 +1348,37 @@ def extract_rust(text, rel, out):
             while text[v0 - 1] != '"':
                 v0 += 1
         id_at[v0] = t
+
+    def count_id(off, c, paired):
+        RS_IDS["occurrences"] += 1
+        if paired:
+            RS_IDS["paired"] += 1
+        else:
+            RS_IDS["unchecked"] += 1
+            RS_OCC.add((rel, off, 0, c))
+
+    # A continuation may split the prefix, leaving no searchable head,
+    # or leave only a fragment. Replace any such hits with the whole id.
+    continued = set()
+    for at, t in id_at.items():
+        if (not t[4] and t[3] >= 0 and "\n" in text[at:t[1]]
+                and t[2].partition(":")[0].upper() in PREFIX_ONTOLOGY):
+            count_id(at, t[2], t[0] in paired_off)
+            for pos, _, _ in _ids_in(text, at, t[1], False):
+                continued.add(pos)
     for a_, b_ in merged:
-        seen_here = []
         for at, written, c in _ids_in(text, a_, b_, False):
+            if at in continued:
+                continue
             tk = id_at.get(at)
             # PAIRED, by position and nothing looser: the chain readers paired the
             # token whose value starts exactly here (id_at holds only tokens that
             # are an identifier and nothing else), or the struct-field reader
-            # matched the identifier at exactly this offset. The token's value is
-            # NOT compared with the text as written: they differ only when the
-            # identifier is broken by a backslash at the end of a line, and that
-            # one is judged as a pair, so it is paired here too and not printed a
-            # second time as a cut-off, unchecked identifier.
+            # matched the identifier at exactly this offset.
             # The underscore spelling (written is None) is never paired.
             paired = written is not None and (
                 (tk is not None and tk[0] in paired_off) or at in field_off)
-            seen_here.append((at, c, paired))
-        for off, c, paired in seen_here:
-            RS_IDS["occurrences"] += 1
-            if paired:
-                RS_IDS["paired"] += 1
-            else:
-                RS_IDS["unchecked"] += 1
-                RS_OCC.add((rel, off, 0, c))
+            count_id(at, c, paired)
 
 # ── JavaScript / TypeScript, and Markdown ────────────────────────────────────
 # Written after a run on a real TypeScript project read 187 files and found no
@@ -945,10 +1407,10 @@ def extract_rust(text, rel, out):
 #     itself contains that ID. A comment standing alone is prose.
 #   - A template string with `${...}` in it is not a literal and is never a label.
 #
-# Still weak, and said so: `name` beside an id is taken for the term's name
-# (`{ id, name: 'btn-x' }`); the comment that ends an id-keyed entry is taken
-# for the name whatever it says (`// legacy`); so is Markdown link text before
-# an id (`[see HP:1](...)`). Each is reported with the text as written.
+# A bare name may be UI metadata. Exclude button handles only from that
+# key, keeping explicit labels. A legacy annotation describes the entry,
+# so check its value when it contains more than a one-character code.
+# Markdown link text before an id may still be prose.
 #
 # NOT read: a pair split between two statements; `id = '...'` assignments; a
 # table from an identifier to its label with no comment ('HP:1': 'Seizure' is
@@ -1167,7 +1629,12 @@ def _script_pairs(text, lexed, rel, out, paired, line_of):
                         or (j < n and toks[j][1] < cs)
                         or _SC_COMMENT_PAREN.match(text, cs, ce)):
                     continue
-                emit(kv, key[1] + 1, _SC_COMMENT_BODY.match(text, cs, ce).group(1), vv)
+                comment = _SC_COMMENT_BODY.match(text, cs, ce).group(1)
+                if comment.lower() == "legacy":
+                    if len(vv.strip()) > 1:
+                        emit(kv, key[1] + 1, vv)
+                else:
+                    emit(kv, key[1] + 1, comment, vv)
                 continue
             low = kv.lower()
             if (low.endswith("id") or low.endswith("curie")) and _SC_FULL.match(vv):
@@ -1175,6 +1642,8 @@ def _script_pairs(text, lexed, rel, out, paired, line_of):
                 ids.append((stem.rstrip("_-"), val))
             elif low.endswith("label"):
                 labels.append((low[:-5].rstrip("_-"), val))
+            elif low == "name" and re.fullmatch(r"btn-[a-z0-9]+(?:-[a-z0-9]+)*", vv):
+                continue
             elif low.endswith("name"):
                 labels.append((low[:-4].rstrip("_-"), val))
         for stem, val in ids:
@@ -1228,10 +1697,17 @@ def _line_finder(text):
 
 def _sc_account(text, rel, paired):
     for off, written, c in _ids_in(text, 0, len(text), False):
-        # spelled as the ontology spells it, or any spelling with a digit after it
-        if (written is not None and written.partition(":")[0] not in _RS_EXACT_PREFIX
-                and not any(ch.isdigit() for ch in written)):
-            continue
+        # Noncanonical numeric spellings also occur as JS properties.
+        # Keep explicit pairs even with malformed local parts. Do not
+        # impose a fixed width on variable-length vocabularies.
+        if written is not None and off not in paired:
+            prefix, _, local = c.partition(":")
+            if prefix not in _RS_EXACT_PREFIX:
+                if not any(ch.isdigit() for ch in local):
+                    continue
+                if (rel.endswith(SCRIPT_EXTS) and prefix.upper() in {"HP", "GO", "SO"}
+                        and local.isdigit() and len(local) != 7):
+                    continue
         SC_IDS["occurrences"] += 1
         if off in paired:
             SC_IDS["paired"] += 1
@@ -1240,7 +1716,6 @@ def _sc_account(text, rel, paired):
             SC_OCC.add((rel, off, 0, c))
 
 
-YAML_EXTS = (".yaml", ".yml")
 YAML_IDS = {"occurrences": 0, "paired": 0, "unchecked": 0}
 YAML_OCC = set()    # (file, offset, 0, identifier): one per occurrence NOT paired
 
@@ -1326,7 +1801,9 @@ def extract(files):
             extract_script(text, rel, pairs)
             continue
 
+        yaml_file = _is_yaml(path)
         lines = text.splitlines()
+        depths = _yaml_depths(lines, yaml_file, rel)
         # Where each line starts, so a pair can be accounted for by its offset.
         line_at, gen_off, _o = [], set(), 0
         for _l in text.splitlines(True):
@@ -1342,25 +1819,39 @@ def extract(files):
             mi = RE_YAML_ID.match(line)
             if mi:
                 # Pair `id:` with a `label:` at the SAME indentation, within 3
-                # lines, and stop at any other `id:` at that indent. Without the
+                # peer lines, and stop at any other `id:` at that indent. Without the
                 # indentation guard the scan walks out of its own mapping and
                 # borrows a sibling block's label — e.g. in docs/evidence.rst it
                 # paired `id: "PMID:30962759"` (whose sibling key is
                 # `description:`, not `label:`) with the ECO label two lines up.
-                found = _yaml_sibling(lines, idx, RE_YAML_LBL)
-                if found and RE_CATEGORY.fullmatch(found):
+                found = _yaml_sibling(lines, idx, RE_YAML_LBL, yaml_file, depths)
+                near = _yaml_sibling(lines, idx, RE_YAML_LBL, yaml_file, None)
+                if near is not None and getattr(near, "raw", near) != getattr(found, "raw", found):
+                    # Mostly another mapping's label. But a layout the depth pass
+                    # misreads must never cost a label without a word.
+                    print(f"{rel}:{idx + 1}: the label nearest this id is not in its mapping, not used",
+                          file=sys.stderr)
+                if isinstance(found, str) and RE_CATEGORY.fullmatch(found):
                     # Same rule as JSON: a category-shaped `label` beside a `name`
                     # in the same mapping is a category; the name is checked.
-                    nm = _yaml_sibling(lines, idx, RE_YAML_NAME)
-                    if nm:
+                    nm = _yaml_sibling(lines, idx, RE_YAML_NAME, yaml_file, depths)
+                    if isinstance(nm, Unread):
+                        found = nm          # the name is the one to check
+                    elif nm:
                         found = nm
                         LABEL_DEFERRED[0] += 1
-                if found:
+                if isinstance(found, Unread):
+                    # A label stands beside the id: it is a pair, one per place,
+                    # and it ends UNRESOLVED. Dropping it let a file end OK with
+                    # a wrong name in it.
+                    UNREAD_PAIRS.append((mi.group(1).replace("_", ":"), found.raw, rel, idx + 1))
+                    gen_off.add(line_at[idx] + mi.start(1))
+                elif found:
                     pairs.append((mi.group(1).replace("_", ":"), found, rel, idx + 1))
                     gen_off.add(line_at[idx] + mi.start(1))
         if path.endswith(MARKDOWN_EXTS):
             extract_markdown(text, rel, pairs, gen_off)
-        if path.endswith(YAML_EXTS):
+        if yaml_file:
             _yaml_account(text, rel, gen_off)
 
     # multi-line Java: setId(...) on one line, setLabel(...) on the next
@@ -1579,6 +2070,7 @@ def _some_term_is_called(curie, word):
     else:
         url = "%s/search?%s" % (OLS_BASE, urllib.parse.urlencode({
             "q": word, "ontology": ont, "exact": "true", "queryFields": "label",
+            # A matching class from this ontology can fall beyond the first 20 hits.
             "rows": "20", "fieldList": "label,type,obo_id"}))
         _LOOKUPS[0] += 1
         if _LOOKUPS[0] % 10 == 0:
@@ -1662,14 +2154,16 @@ for _p in pairs:
     else:
         _kept.append(_p)
 pairs = _kept
+_unread = [p for p in UNREAD_PAIRS if not _not_id_shape(p[0])]
+_NOT_SHAPE.extend(p for p in UNREAD_PAIRS if _not_id_shape(p[0]))
 
 src = ("offline-map" if OFFLINE is not None
        else ("disabled(--no-network)" if NO_NETWORK else OLS_BASE))
 print("ontology-term-validate %s" % VERSION)
 print("scan roots     : %d" % len(roots))
 print("files read     : %d" % files_read)
-print("pairs found    : %d" % len(pairs))
-print("distinct CURIEs: %d" % len({p[0] for p in pairs}))
+print("pairs found    : %d" % (len(pairs) + len(_unread)))
+print("distinct CURIEs: %d" % len({p[0] for p in pairs} | {p[0] for p in _unread}))
 print("resolver       : %s" % src)
 _unl = len({o[3] for o in RS_OCC})
 if _unl:
@@ -1689,6 +2183,13 @@ if _unl:
 if LABEL_DEFERRED[0]:
     print("label deferred to name: %d (a category-shaped label sat beside a name; the name was checked, the label was not)"
           % LABEL_DEFERRED[0])
+if SKIPPED_FILES:
+    SKIPPED_FILES.sort()
+    print("skipped files  : %d HTML, Vue or Svelte files NOT read" % len(SKIPPED_FILES))
+    for path in SKIPPED_FILES[:10]:
+        print("                 " + path)
+    if len(SKIPPED_FILES) > 10:
+        print("                 and %d more; --json lists them all" % (len(SKIPPED_FILES) - 10))
 if SKIPPED_DIRS:
     print("skipped dirs   : %d director%s NOT read, holding files of a type this tool reads: %s%s"
           % (len(SKIPPED_DIRS), "y" if len(SKIPPED_DIRS) == 1 else "ies",
@@ -1709,7 +2210,7 @@ if RS_LEX_WARN:
         print("                 " + w)
 print("")
 
-if not pairs:
+if not pairs and not _unread:
     print("EMPTY SCAN — zero (CURIE, label) pairs were found%s." % (
         " to judge (%s)" % ", ".join(
             x for x in ("%d set aside as not identifier-shaped" % len(_NOT_SHAPE) if _NOT_SHAPE else "",
@@ -1725,6 +2226,7 @@ if not pairs:
                            "unresolved": 0, "obsolete": 0,
                            "not_identifier_shaped": len(_NOT_SHAPE), "not_a_label": len(_NOT_LABEL),
                            "label_deferred_to_name": LABEL_DEFERRED[0]},
+                "skipped_files": SKIPPED_FILES,
                 "skipped_dirs": [{"dir": d, "files": n} for d, n in SKIPPED_DIRS],
                 "not_a_label_pairs": [
                     {"curie": p[0], "written": p[1], "file": p[2], "line": p[3], "why": p[4]} for p in _NOT_LABEL],
@@ -1770,6 +2272,10 @@ for curie, label, rel, lineno, alt in pairs:
     rows.append({"curie": curie, "written": label, "ontology": cur,
                  "verdict": verdict, "note": note, "file": rel, "line": lineno})
 
+for curie, raw, rel, lineno in _unread:
+    rows.append({"curie": curie, "written": raw, "ontology": "",
+                 "verdict": "UNRESOLVED", "note": "value-not-read", "file": rel, "line": lineno})
+
 rows.sort(key=lambda r: (r["verdict"], r["curie"], r["file"], r["line"]))
 c = {k: 0 for k in ("OK", "SYNONYM", "MISMATCH", "UNRESOLVED", "OBSOLETE")}
 for r in rows:
@@ -1811,7 +2317,7 @@ print("SUMMARY ok=%d synonym=%d mismatch=%d unresolved=%d obsolete=%d pairs=%d"
 if c["MISMATCH"]:
     code, verdict = EXIT_MISMATCH, "MISMATCH"
 elif c["UNRESOLVED"]:
-    if TOLERATE:
+    if TOLERATE and not _unread:
         code, verdict = EXIT_OK, "OK-WITH-UNRESOLVED (--tolerate-unresolved)"
     else:
         code, verdict = EXIT_UNRESOLVED, "CANNOT-DETERMINE"
@@ -1826,6 +2332,7 @@ write_json({"version": VERSION, "verdict": verdict, "exit": code,
                        "obsolete": c["OBSOLETE"], "pairs": len(rows),
                        "not_identifier_shaped": len(_NOT_SHAPE), "not_a_label": len(_NOT_LABEL),
                            "label_deferred_to_name": LABEL_DEFERRED[0]},
+            "skipped_files": SKIPPED_FILES,
             "skipped_dirs": [{"dir": d, "files": n} for d, n in SKIPPED_DIRS],
             "not_a_label_pairs": [
                 {"curie": p[0], "written": p[1], "file": p[2], "line": p[3], "why": p[4]} for p in _NOT_LABEL],

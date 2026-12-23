@@ -114,6 +114,7 @@ R
 # Offline resolution map: CURIE <TAB> label <TAB> synonym|synonym
 MAP="${WORK}/map.tsv"
 cat > "${MAP}" <<'M'
+HP:Imag99	Zirli bloom
 HP:0001250	Seizure	Seizures|Epileptic seizure
 NCIT:C51899	Radical Cystoprostatectomy	Cystoprostatectomy|Radical Cystoprostatectomy
 NCIT:C5189	Breast Extraskeletal Osteosarcoma	Breast Osteosarcoma
@@ -207,6 +208,18 @@ run_tool --offline-map "${MAP}" --tolerate-unresolved "${WORK}/unresolved"; rc=$
 if [ $rc -eq 0 ] && has "${WORK}/out" "unresolved=1" && has "${WORK}/out" "OK-WITH-UNRESOLVED"; then
   ok "--tolerate-unresolved -> exit 0 but unresolved=1 still reported"
 else bad "--tolerate-unresolved behaviour wrong (got exit ${rc})" "${WORK}/out"; fi
+
+# 10b — tolerance covers lookup failures only, even in a mixed scan.
+cat > "${WORK}/unread.yaml" <<'Y'
+id: HP:Imag99
+label: >-
+  Zirli drift
+Y
+run_tool --offline-map "${MAP}" --tolerate-unresolved "${WORK}/unread.yaml" "${WORK}/unresolved"; rc=$?
+if [ $rc -eq 4 ] && has "${WORK}/out" "reason=value-not-read" && has "${WORK}/out" "unresolved=2 " \
+   && has "${WORK}/out" "VERDICT CANNOT-DETERMINE"; then
+  ok "tolerance keeps exit 4 for an unread value alongside a missing term"
+else bad "tolerance excused an unread value (exit ${rc})" "${WORK}/out"; fi
 
 # 11 — both #451 surfaces (Java + RST yaml block) are detected
 run_tool --offline-map "${MAP}" "${WORK}/451"; rc=$?
@@ -940,6 +953,26 @@ if [ ${ACC_BAD} -eq 0 ]; then
   ok "accounting: occurrences = paired + unchecked = grep truth over every file = header, over ${ACC_N} cases"
 else bad "accounting: ${ACC_BAD} of ${ACC_N} raw-string cases dropped or invented an occurrence"; fi
 
+accfx lx_raw_break <<'R'
+fn f() { let blob = r#"["HP\
+    :Imag99", "Zirli bloom"]"#; }
+R
+run_tool --offline-map "${MAP}" "${WORK}/lx_raw_break"; rc=$?
+if [ $rc -eq 3 ] && has "${WORK}/out" "pairs=0"; then
+  ok "raw blob keeps the backslash and newline inside quoted text"
+else bad "raw blob invented a continued identifier" "${WORK}/out"; fi
+
+accfx lx_prefix_break <<'R'
+fn f() { pair("HP\
+    :Imag99", "Zirli drift"); }
+R
+W_BAD=0
+wcase lx_prefix_break 1 0
+run_tool --offline-map "${MAP}" "${WORK}/lx_prefix_break"; rc=$?
+if [ $rc -eq 1 ] && [ "$W_BAD" -eq 0 ] && has "${WORK}/out" "mismatch=1"; then
+  ok "continued prefix counts as one paired occurrence"
+else bad "continued prefix must be counted and judged" "${WORK}/out"; fi
+
 # finding 3: pasted escaped JSON in a raw string must not go quadratic
 python3 - "${WORK}/lx_esc" <<'PYE'
 import os, sys
@@ -1396,6 +1429,10 @@ if [ $rc -eq 1 ] && has "${WORK}/out" "mismatch=4" && has "${WORK}/out" "not a l
   ok "not a label: if the ontology cannot be asked about a field word, the pair is judged, not set aside"
 else bad "not a label: an unanswerable search should judge field words (got exit ${rc})" "${WORK}/out"; fi
 expect 0 nl_uberon  "not a label: a term really labelled like an ontology's name is right" "ok=1" '!not a label'
+# A field word that is only another term's synonym is still set aside.
+printf 'HP:Imag65\tZirli glint\ttitle\n' >> "${MAP}"
+printf '%s\n' 'v = [("HP:Imag99", "title")]' > "${WORK}/nl_other_syn.py"
+expect 3 nl_other_syn.py "field word found only as another term's synonym" "a field name" "pairs=0"
 expect 3 nl_syn     "not a label: a code name beside a term that merely HAS an underscore synonym is set aside" "not a label    : 1 pair" "a code name"
 expect 0 nl_real    "not a label: a synonym with underscores, and labels that are HP, evidence or one letter, are right names" "ok=2" "synonym=2" '!not a label'
 expect 1 nl_field   "not a label: bare field words and one letter are set aside; a capitalised word is judged" "not a label    : 4 pairs" "a field name" "one character" "mismatch=1" "written='Name'"
@@ -1761,6 +1798,261 @@ run_tool --offline-map "${MAP}" --json "${WORK}/ylist.json" "${WORK}/ylist_flow"
 if [ $rc -eq 3 ] && has "${WORK}/out" "unlabelled ids : 2 distinct identifiers in YAML" && [ "$(yids "${WORK}/ylist.json")" = "2 0 2" ]; then
   ok "YAML list: a YAML shape the reader does not know (flow mapping, bare list) is counted and printed as NOT checked, not dropped"
 else bad "YAML list: unread YAML identifiers must be counted (got exit ${rc}, yaml_ids $(yids "${WORK}/ylist.json"))" "${WORK}/out"; fi
+# ── the YAML reader: document markers, escapes, continued values, .YAML ──────
+# Fixtures are synthetic. In the *_cross cases the label after the marker is
+# wrong for, or right for, the id before it: either way it must not be read.
+yfx yd_cross <<'Y'
+id: HP:0001250
+--- # note
+label: Seizure
+---
+id: HP:0001250
+--- !tag
+label: Marfan syndrome
+---
+id: HP:0001250
+... # end
+label: Seizure
+Y
+yfx yd_up <<'Y'
+label: Seizure
+--- !tag
+id: HP:0001250
+Y
+yfx yd_ok <<'Y'
+id: HP:0001250
+label: Seizure
+--- # note
+id: MONDO:0007947
+label: Marfan syndrome
+--- !tag
+id: HP:0000006
+label: Autosomal dominant inheritance
+Y
+yfx yd_bad <<'Y'
+--- # note
+id: HP:0001250
+label: Marfan syndrome
+Y
+# `---x` is a key, not a marker: the mapping goes on, and the label is read.
+yfx yd_dashkey <<'Y'
+id: HP:0001250
+---x: 1
+label: Marfan syndrome
+Y
+# A YAML block quoted in .rst is indented, and its marker still separates.
+mkdir -p "${WORK}/yd_rst"
+cat > "${WORK}/yd_rst/p.rst" <<'Y'
+.. code-block:: yaml
+
+    id: HP:0001250
+    --- # note
+    label: Seizure
+Y
+run_tool --offline-map "${MAP}" --json "${WORK}/ylist.json" "${WORK}/yd_cross"; rc=$?
+if [ $rc -eq 3 ] && has "${WORK}/out" "pairs=0" && [ "$(yids "${WORK}/ylist.json")" = "3 0 3" ]; then
+  ok "YAML marker: no label is read across '--- # note', '--- !tag' or '... # end'"
+else bad "YAML marker: a label crossed a document marker (got exit ${rc}, yaml_ids $(yids "${WORK}/ylist.json"))" "${WORK}/out"; fi
+expect 3 yd_up      "YAML marker: going up from an id stops at '--- !tag'" "pairs=0"
+expect 0 yd_ok      "YAML marker: each document keeps its own pair -> ok=3" "ok=3 " "pairs=3"
+expect 1 yd_bad     "YAML marker: a wrong label after '--- # note' is still read -> MISMATCH" "mismatch=1"
+expect 1 yd_dashkey "YAML marker: '---x:' is a key, not a marker; the wrong label past it is read -> MISMATCH" "mismatch=1"
+expect 3 yd_rst     "YAML marker: an indented marker in a .rst YAML block still separates" "pairs=0"
+
+# Every escape inside the right name: left as written, each would add a letter
+# to the name and read MISMATCH.
+yfx ye_ok <<'Y'
+a:
+  - id: HP:0001250
+    label: "\aSei\bzure\e"
+  - id: MONDO:0007947
+    label: "\fMarfan\Nsyndrome\v"
+  - id: HP:0000006
+    label: "Autosomal\Ldominant\Pinheritance\_"
+  - id: NCIT:C51899
+    label: "Radical\	Cystoprostatectomy"
+Y
+# The wrong name, so the report prints what was decoded, code point by code point.
+yfx ye_bad <<'Y'
+id: HP:0001250
+label: "Marfan\a\b\e\f\v\N\_\L\P\	syndrome"
+Y
+expect 0 ye_ok  "YAML escapes: \\a \\b \\e \\f \\v \\N \\L \\P \\_ and backslash-tab inside the right name -> ok=4" "ok=4 " "pairs=4"
+expect 1 ye_bad "YAML escapes: each is decoded to its own character; the wrong name is still a MISMATCH" \
+  "mismatch=1" "written='Marfan\\x07\\x08\\x1b\\x0c\\x0b\\x85\\xa0\\u2028\\u2029\\tsyndrome'"
+
+# A double-quoted value that goes on over the next lines.
+yfx yc_ok <<'Y'
+a:
+  - id: HP:0001250
+    label: "
+      Seizure"
+  - id: MONDO:0007947
+    label: "Marfan
+      syndrome", # a note
+  - id: NCIT:C51899
+    label: "Radical Cysto\
+      prostatectomy"   # joined inside a word
+  - id: HP:0000006
+    label: "Autosomal dominant
+
+      inheritance"
+  - id: HP:0001250
+    label: Disease
+    name: "Epileptic
+      seizure"
+Y
+# The first line ALONE is the right name. Reading only that line said OK.
+yfx yc_first <<'Y'
+id: HP:0001250
+label: "Seizure
+  disorder of an invented kind"
+Y
+# Folding, to the character. printf, so that trailing blanks are visible here:
+# blanks before a break are dropped, unless a backslash keeps them.
+mkdir -p "${WORK}/yc_fold"
+printf '%s\n' 'id: HP:0001250' 'label: "Marfan   	' '    syndrome of\' '    ten  \' '    more\ ' '    here' '' '    end"' \
+  > "${WORK}/yc_fold/p.yaml"
+# No closing quote that YAML would accept: each pair is UNRESOLVED, never OK.
+yfx yc_unread <<'Y'
+a:
+  - id: HP:0001250
+    label: "Seizure
+  - id: HP:0001250
+    label: "Seizure
+      " and more
+  - id: HP:0001250
+    label: "Seizure
+    other: x"
+  - id: MONDO:0007947
+    label: "Marfan syndrome"
+  - label: "Seizure
+    id: HP:0001250
+  - id: MONDO:0007947
+    label: Disease
+    name: "Marfan syndrome
+  - id: HP:0001250
+    label: "Seizure
+Y
+expect 0 yc_ok    "YAML continued value: read to its closing quote (fold, escaped break, empty line, name) -> ok=4 synonym=1" "ok=4 " "synonym=1" "pairs=5" "label deferred to name: 1"
+expect 1 yc_first "YAML continued value: a right first line is not the value -> MISMATCH on the whole" \
+  "mismatch=1" "written='Seizure disorder of an invented kind'"
+expect 1 yc_fold  "YAML continued value: folded as YAML folds it" \
+  "written='Marfan syndrome often  more  here\\nend'"
+run_tool --offline-map "${MAP}" --json "${WORK}/ylist.json" "${WORK}/yc_unread"; rc=$?
+if [ $rc -eq 4 ] && has "${WORK}/out" "ok=1 " && has "${WORK}/out" "unresolved=6 " && has "${WORK}/out" "pairs=7" \
+   && has "${WORK}/out" "reason=value-not-read" && hasnt "${WORK}/out" "written='Disease'" && [ "$(yids "${WORK}/ylist.json")" = "7 7 0" ]; then
+  ok "YAML continued value: with no closing quote each pair is UNRESOLVED (exit 4), the category label is not judged in the name's place, and the next item is still read"
+else bad "YAML continued value: an unclosed value was judged, or swallowed the next item (got exit ${rc}, yaml_ids $(yids "${WORK}/ylist.json"))" "${WORK}/out"; fi
+
+# A wrong name the reader cannot read must not end OK. Each file holds one right
+# pair and one such value: four rows found in review.
+yn_case() {  # $1 dir, then the lines of the unreadable entry
+  local d="$1"; shift
+  mkdir -p "${WORK}/${d}"
+  { printf '%s\n' 'a:' '  - id: MONDO:0007947' '    label: Marfan syndrome' '  - id: HP:0001250'
+    printf '%s\n' "$@"; } > "${WORK}/${d}/p.yaml"
+}
+yn_case yn_keycol  '    label: "Totally wrong'    '    name"'
+yn_case yn_drug    '    label: Drug' '    name: "Totally wrong' '    name"'
+yn_case yn_noquote '    label: "Totally wrong name'
+yn_case yn_after   '    label: "Seizure" of an invented kind'
+yn_case yn_single  "    label: 'Seizure' of an invented kind"
+yn_case yn_below   '    label: # a note'         '      Totally wrong name'
+yn_case yn_next    '    label:'                  '      Totally wrong name'
+yn_case yn_plain   '    label: Seizure'          '      of an invented kind'
+yn_case yn_sqfold  "    label: 'Seizure"         "      of an invented kind'"
+yn_case yn_block   '    label: >-'               '      Totally wrong name'
+yn_case yn_pipe    '    label: |'                '      Totally wrong name'
+for d in yn_keycol yn_drug yn_noquote yn_after yn_single yn_below yn_next yn_plain yn_sqfold yn_block yn_pipe; do
+  expect 4 "$d" "YAML unreadable value (${d#yn_}): UNRESOLVED, exit 4, never OK" \
+    "ok=1 " "unresolved=1 " "pairs=2" "reason=value-not-read" "VERDICT CANNOT-DETERMINE"
+done
+
+# Exercise both quote styles and a folded double quote at collection ends.
+yfx yn_brace <<'Y'
+id: HP:Imag99
+label: "Zirli
+  drift" }
+Y
+expect 1 yn_brace "YAML folded wrong name before }" "written='Zirli drift'" "mismatch=1"
+for tail in '}' '},' ']' '],'; do
+  yfx yn_close_ok <<Y
+id: HP:Imag99
+label: "Zirli bloom"$tail # end
+Y
+  yfx yn_close_bad <<Y
+id: HP:Imag99
+label: 'Zirli drift'$tail
+Y
+  expect 0 yn_close_ok "YAML right name before $tail" "ok=1 "
+  expect 1 yn_close_bad "YAML wrong name before $tail" "written='Zirli drift'" "mismatch=1"
+done
+
+yfx yn_before <<'Y'
+- label: "Zirli bloom
+    with
+    extra
+    drift"
+  id: HP:Imag99
+Y
+expect 1 yn_before "YAML folded label before id" "written='Zirli bloom with extra drift'" "mismatch=1"
+yfx yn_before_unread <<'Y'
+- label: Zirli bloom
+    drift
+  id: HP:Imag99
+- label: |
+    Zirli drift
+  id: HP:Imag99
+- label: 'Zirli bloom
+    drift'
+  id: HP:Imag99
+Y
+expect 4 yn_before_unread "YAML unreadable labels before id" "reason=value-not-read" "unresolved=3 " "ok=0 "
+yfx yn_between <<'Y'
+- id: HP:Imag99
+  note: "Zirli
+    bloom"
+  label: Zirli drift
+Y
+expect 1 yn_between "YAML label after a two-line note" "written='Zirli drift'" "mismatch=1"
+
+# A comment after a plain value is not part of it. Read as part of it, the first
+# line here matched the whole name and said OK.
+yfx yn_comment <<'Y'
+id: HP:0000006
+label: Autosomal # dominant inheritance
+Y
+yfx yn_comment_ok <<'Y'
+a:
+  - id: HP:0001250
+    label: Seizure # a note
+  - id: MONDO:0007947
+    label: Marfan syndrome   # another, with a "quote"
+Y
+expect 1 yn_comment    "YAML comment after a plain value: the value ends before it -> MISMATCH" "mismatch=1" "written='Autosomal'"
+expect 0 yn_comment_ok "YAML comment after a right plain value: OK" "ok=2 " "pairs=2"
+
+# .YAML and .YML in any letter case. The names differ by more than case, for
+# file systems that ignore it.
+mkdir -p "${WORK}/yu_ok/build" "${WORK}/yu_bad"
+printf '%s\n' 'id: HP:0001250' 'label: Seizure' > "${WORK}/yu_ok/a.YAML"
+printf '%s\n' 'id: MONDO:0007947' 'label: Marfan syndrome' > "${WORK}/yu_ok/b.YML"
+printf '%s\n' 'id: HP:0000006' 'label: Autosomal dominant inheritance' 'x: [HP:0001250]' > "${WORK}/yu_ok/c.Yaml"
+printf '%s\n' 'id: HP:0001250' 'label: Seizure' > "${WORK}/yu_ok/build/d.YML"
+printf '%s\n' 'id: HP:0001250' 'label: Marfan syndrome' > "${WORK}/yu_bad/e.YAML"
+run_tool --offline-map "${MAP}" --json "${WORK}/ylist.json" "${WORK}/yu_ok"; rc=$?
+if [ $rc -eq 0 ] && has "${WORK}/out" "ok=3 " && has "${WORK}/out" "files read     : 3" && has "${WORK}/out" "build (1)" \
+   && [ "$(yids "${WORK}/ylist.json")" = "4 3 1" ]; then
+  ok "YAML upper case: .YAML, .YML and .Yaml are scanned, their unread ids counted, and one in a skipped dir named"
+else bad "YAML upper case: an upper-case YAML file was not scanned (got exit ${rc}, yaml_ids $(yids "${WORK}/ylist.json"))" "${WORK}/out"; fi
+expect 1 yu_bad "YAML upper case: a wrong label in a .YAML file -> MISMATCH" "mismatch=1" "e.YAML"
+# A file named on the command line is read whatever it is called; it must be counted too.
+run_tool --offline-map "${MAP}" --json "${WORK}/ylist.json" "${WORK}/yu_ok/c.Yaml"; rc=$?
+if [ $rc -eq 0 ] && [ "$(yids "${WORK}/ylist.json")" = "2 1 1" ]; then
+  ok "YAML upper case: a .Yaml file named directly has its unread ids counted"
+else bad "YAML upper case: ids in a directly named .Yaml file were not counted (got exit ${rc}, yaml_ids $(yids "${WORK}/ylist.json"))" "${WORK}/out"; fi
+
 # The README's own YAML sample, run exactly as printed. It once carried a
 # comment after an unquoted id, which the reader takes as part of the value:
 # a stranger who copied the sample was told it held no pairs.
@@ -1779,6 +2071,698 @@ else
   bad "README: README.md not found beside the selftest, so its YAML sample was not run" "${WORK}/out"
 fi
 
+
+# Reader regression cases. Count repeated uses independently of deduplicated rows.
+printf 'HP:9977133\tZirli bloom\n' >> "${MAP}"
+reader_case() { # fixture, reader, exit, paired, unchecked, expected output...
+  local file="$1" reader="$2" want="$3" pairs="$4" unchecked="$5"
+  shift 5
+  cat > "${WORK}/$file"
+  run_tool --no-network --offline-map "${MAP}" --json "${WORK}/reader.json" "${WORK}/$file"
+  local rc=$? needle
+  for needle in "$@"; do
+    if [[ "$needle" == !* ]]; then
+      hasnt "${WORK}/out" "${needle#!}" || { bad "$file unexpected $needle" "${WORK}/out"; return; }
+      continue
+    fi
+    has "${WORK}/out" "$needle" || { bad "$file missing $needle" "${WORK}/out"; return; }
+  done
+  if [ "$rc" -eq "$want" ] && python3 - "${WORK}/reader.json" "${WORK}/out" "$reader" "$pairs" "$unchecked" "${WORK}/$file" <<'PY'
+import json, re, sys
+report, output, reader, paired, unchecked, source = sys.argv[1:]
+counts = json.load(open(report))[reader + "_ids"]
+truth = len(re.findall(r"(?:HP|hp|go|so):9977133|(?:HP|hp|chebi):42", open(source).read()))
+m = re.search(r"unlabelled ids : (\d+) distinct.*?(?:\[(\d+) occurrences\])?\n", open(output).read())
+header = int(m[2] or m[1]) if m else 0
+sys.exit(not (counts["occurrences"] == truth == int(paired) + int(unchecked)
+              and counts["paired"] == int(paired) and counts["unchecked"] == header == int(unchecked)))
+PY
+  then ok "reader verdict and accounting $file"
+  else bad "reader verdict or accounting $file" "${WORK}/out"; fi
+}
+for tail in '}' '],'; do
+  reader_case flow.yaml yaml 1 2 0 "written='Zirli drift'" "ok=1 " <<Y
+control:
+  id: HP:9977133
+  label: Zirli bloom
+node: {
+  label: "Zirli drift",
+  id: HP:9977133 $tail # end
+Y
+done
+reader_case indentless.yaml yaml 1 3 1 "mismatch=2" "ok=1 " <<'Y'
+- id: HP:9977133
+  label: Zirli bloom
+- id: HP:9977133
+  synonyms:
+  - value: Vexi dust
+    label: Zirli bloom
+  - value: Vexi mist
+  label: Zirli drift
+- label: Zirli frost
+  synonyms:
+  - value: Vexi mist
+  id: HP:9977133
+- id: HP:9977133
+  synonyms:
+  - label: Zirli bloom
+- label: Zirli mist
+Y
+
+# A value written over several lines closes with `]` or `}` at the key's own
+# column. That line ends the value, not the mapping.
+reader_case multiline.yaml yaml 1 3 0 "mismatch=2" "ok=1 " <<'Y'
+- id: HP:9977133
+  label: Zirli bloom
+- id: HP:9977133
+  synonyms: [  # over several lines
+    Vexi dust,
+    Vexi mist
+  ]
+  label: Zirli drift
+- label: Zirli frost
+  meta: {
+    a: 1
+  }  # see [1]
+  id: HP:9977133
+Y
+
+# The same when the first items stand on the opening line; brackets in quotes or
+# in a comment do not count.
+reader_case firstitems.yaml yaml 1 3 0 "mismatch=3" <<'Y'
+- id: HP:9977133
+  synonyms: [one, "two ]",
+    three
+  ]
+  label: Zirli drift
+- id: HP:9977133
+  meta: {source: x,  # not }
+    a: 1
+  }
+  label: Zirli frost
+- label: Zirli dust
+  synonyms: ['it''s [', other,
+    more
+  ]
+  id: HP:9977133
+Y
+
+# A closer that opens the next collection still ends ours: nothing is borrowed.
+reader_case reopened.yaml yaml 3 0 1 "EMPTY SCAN" <<'Y'
+nodes: [
+{
+  label: Zirli bloom
+}, {
+  id: HP:9977133
+}
+]
+Y
+
+# A closer with no opener among the peer lines ends our own mapping: the label
+# after it belongs to the one outside.
+reader_case closed.yaml yaml 3 0 1 "EMPTY SCAN" <<'Y'
+outer: {
+  inner: {
+  id: HP:9977133
+  },
+  label: Zirli bloom
+}
+Y
+
+reader_case adjacent.yaml yaml 3 0 2 "EMPTY SCAN" <<'Y'
+nodes: [
+  {
+  id: HP:9977133 },
+  {
+  label: Zirli bloom },
+  {
+  id: HP:9977133 }
+]
+Y
+
+# Opener below the peer, closer at the peer column, and the reverse.
+reader_case below.yaml yaml 1 1 0 "written='Zirli drift'" <<'Y'
+- id: HP:9977133
+  synonyms:
+    [one, two,
+     three
+  ]
+  label: Zirli drift
+Y
+reader_case thirdpeer.yaml yaml 1 1 0 "written='Zirli drift'" <<'Y'
+- id: HP:9977133
+  synonyms:
+    [one, two,
+     three
+  ]
+  extra: dust
+  label: Zirli drift
+Y
+reader_case borrowed.yaml yaml 3 0 1 "EMPTY SCAN" "borrowed.yaml:3: the label nearest this id is not in its mapping" <<'Y'
+outer: {
+  inner: {
+  id: HP:9977133,
+  synonyms: [one,
+    two]
+  },
+  label: Zirli bloom
+}
+Y
+reader_case plain.yaml yaml 1 1 0 "written='Zirli frost'" <<'Y'
+id: HP:9977133
+note: see [1
+label: Zirli frost
+Y
+reader_case apostrophe.yaml yaml 1 1 0 "written='Zirli frost'" <<'Y'
+id: HP:9977133
+note: don't
+notes:
+  [two
+]
+label: Zirli frost
+Y
+reader_case quotedpeer.yaml yaml 1 1 0 "written='Zirli drift'" <<'Y'
+node: {
+  id: HP:9977133,
+  note: "one
+  label: Zirli bloom
+  two",
+  label: Zirli drift
+}
+Y
+reader_case dash.yaml yaml 1 1 0 "written='Zirli frost'" <<'Y'
+id: HP:9977133
+notes:
+- [one,
+  two
+]
+extra: dust
+label: Zirli frost
+Y
+reader_case text.yaml yaml 1 2 0 "mismatch=2" <<'Y'
+- id: HP:9977133
+  note: |-
+    [one
+  label: Zirli drift
+- id: HP:9977133
+  note: >2-
+    {two
+  label: Zirli frost
+Y
+reader_case quotes.yaml yaml 1 2 0 "mismatch=2" <<'Y'
+- id: HP:9977133
+  note: "Vexi \"
+    [one"
+  label: Zirli drift
+- id: HP:9977133
+  note: ['it''s
+    [two', "three ]", # [
+    four
+  ]
+  label: Zirli frost
+Y
+reader_case nestedflow.yaml yaml 1 1 0 "written='Zirli drift'" <<'Y'
+id: HP:9977133
+notes: [one,{
+label: Zirli bloom
+},two]
+label: Zirli drift
+Y
+reader_case flowend.yaml yaml 1 1 0 "written='Zirli drift'" <<'Y'
+id: HP:9977133
+notes: [one, # [
+  two]
+label: Zirli drift
+Y
+reader_case swapped.yaml yaml 3 0 1 "EMPTY SCAN" <<'Y'
+nodes: [
+  {
+  id: HP:9977133
+    }, {
+  label: Zirli bloom
+  }
+]
+Y
+reader_case indentedclose.yaml yaml 1 1 0 "written='Zirli drift'" <<'Y'
+nodes: [{
+  id: HP:9977133,
+  label: Zirli drift
+    }, {
+  label: Zirli bloom
+}]
+Y
+# Markdown has no yaml_ids accounting. Require both verdicts in each file.
+prose_case() {
+  local file="$1" rc
+  cat > "${WORK}/$file"
+  run_tool --no-network --offline-map "${MAP}" "${WORK}/$file"; rc=$?
+  if [ "$rc" -eq 1 ] && has "${WORK}/out" "ok=1 " && has "${WORK}/out" "written='Zirli drift'"; then
+    ok "reader sees both examples in $file"
+  else bad "reader missed an example in $file (exit $rc)" "${WORK}/out"; fi
+}
+prose_case double.md <<'Y'
+id: HP:9977133
+label: Zirli bloom
+
+"@
+```yaml
+id: HP:9977133
+label: Zirli drift
+```
+"done"
+Y
+prose_case single.md <<'Y'
+id: HP:9977133
+label: Zirli bloom
+
+' &
+```yaml
+id: HP:9977133
+label: Zirli drift
+```
+That's
+Y
+prose_case table.md <<'Y'
+id: HP:9977133
+label: Zirli bloom
+
+| # |
+
+    id: HP:9977133
+    label: Zirli drift
+Y
+reader_case example.yaml yaml 1 2 0 "ok=1 " "written='Zirli drift'" <<'Y'
+control:
+  id: HP:9977133
+  label: Zirli bloom
+example: |
+  id: HP:9977133
+  label: Zirli drift
+Y
+reader_case wrapquote.yaml yaml 1 2 0 "ok=1 " "written='Zirli drift'" '!legacy YAML' <<'Y'
+- id: HP:9977133
+  label: Zirli bloom
+- id: HP:9977133
+  note: Vexi
+    'usual
+  label: Zirli drift
+  tail: That's
+Y
+reader_case wrapbracket.yaml yaml 1 2 0 "ok=1 " "written='Zirli drift'" '!legacy YAML' <<'Y'
+- id: HP:9977133
+  label: Zirli bloom
+- id: HP:9977133
+  note: Vexi
+
+    [0, 1) apply
+  label: Zirli drift
+Y
+# The value starts on the line below its key or dash and wraps at that same column.
+reader_case wrapbelow.yaml yaml 1 4 0 "mismatch=4" '!legacy YAML' <<'Y'
+- id: HP:9977133
+  note:
+    Vexi
+    'usual
+  label: Zirli drift
+- id: HP:9977133
+  note: # Vexi
+
+    Vexi
+    'dust
+  label: Zirli frost
+- id: HP:9977133
+  notes:
+  -
+    Vexi
+    [0, 1) apply
+  - two
+  label: Zirli dust
+- id: HP:9977133
+  child:
+    note:
+      Vexi
+      "usual
+  label: Zirli moss
+  tail: That's
+Y
+# An anchor or a tag stands before the value: a quote, a block or a collection still opens.
+reader_case property.yaml yaml 1 12 0 "mismatch=12" '!legacy YAML' '!not used' <<'Y'
+- id: HP:9977133
+  note: !!str |
+    Vexi: "see
+  label: Zirli drift
+  tail: "one"
+- id: HP:9977133
+  note: &a !!str "see
+    [one"
+  label: Zirli frost
+- id: HP:9977133
+  note: &b
+    Vexi
+    'usual
+  label: Zirli dust
+- id: HP:9977133
+  notes: !!seq [ &c "one ]", !<tag:x> two,
+    *c ]
+  label: Zirli moss
+- id: HP:9977133
+  notes:
+  - &d >-
+    That's
+  label: Zirli fern
+  tail: That's
+- id: HP:9977133
+  note:
+    |
+    Vexi: "see
+  label: Zirli reed
+  tail: "one"
+- id: HP:9977133
+  note: ! |
+    Vexi: "see
+  label: Zirli silt
+  tail: "one"
+- id: HP:9977133
+  note: ! "see
+    [one"
+  label: Zirli loam
+- id: HP:9977133
+  notes:
+  - |
+   Vexi: "see
+  label: Zirli peat
+  tail: "one"
+- id: HP:9977133
+  note:
+    !!str
+    |
+   Vexi: "see
+  label: Zirli clay
+  tail: "one"
+- id: HP:9977133
+  note:
+    &e  # Vexi
+
+    !!str
+    Vexi
+   'usual
+  label: Zirli marl
+- id: HP:9977133
+  notes:
+  -
+    !!str
+    |
+   Vexi: "see
+  label: Zirli chalk
+  tail: "one"
+Y
+reader_case wrapflow.yaml yaml 1 1 0 "written='Zirli drift'" '!legacy YAML' <<'Y'
+node: {
+  id: HP:9977133,
+  note: Vexi
+  'usual, more: [
+  "one ]", two],
+  label: Zirli drift
+}
+Y
+reader_case wraplist.yaml yaml 1 1 0 "written='Zirli drift'" '!legacy YAML' <<'Y'
+id: HP:9977133
+notes:
+- Vexi
+  [0, 1) apply
+- [one,
+  two
+]
+label: Zirli drift
+Y
+reader_case collections.yaml yaml 1 3 0 "mismatch=3" '!legacy YAML' <<'Y'
+- id: HP:9977133
+  note:
+    [one,
+     two
+  ]
+  label: Zirli drift
+- id: HP:9977133
+  note: # Vexi
+    # Vexi
+    [one,
+     two
+  ]
+  label: Zirli frost
+- id: HP:9977133
+  note: [Vexi # end
+    , [one,
+       two]
+  ]
+  label: Zirli dust
+Y
+cat > "${WORK}/quiet.md" <<'Y'
+if (a) { b() }
+}
+It's here
+---
+[one
+---
+Y
+run_tool --no-network --offline-map "${MAP}" "${WORK}/quiet.md"; rc=$?
+if [ "$rc" -eq 3 ] && hasnt "${WORK}/out" "legacy YAML"; then ok "no reader warning for prose without a record"
+else bad "prose without a record warns (exit $rc)" "${WORK}/out"; fi
+reader_case unfinished.yaml yaml 1 1 0 "unclosed flow collection" "legacy YAML sibling search" "mismatch=1" <<'Y'
+id: HP:9977133
+note:
+  [one
+label: Zirli drift
+Y
+reader_case stray.yaml yaml 1 1 0 "unexpected flow closer" "legacy YAML sibling search" "mismatch=1" <<'Y'
+]
+id: HP:9977133
+label: Zirli drift
+Y
+reader_case reset.yaml yaml 1 1 0 "unclosed flow collection at document marker" "written='Zirli drift'" <<'Y'
+unfinished: [
+---
+id: HP:9977133
+note: see [1
+label: Zirli drift
+Y
+reader_case tab.yaml yaml 1 1 0 "tab in indentation" "legacy YAML sibling search" "mismatch=1" <<'Y'
+	# tab
+id: HP:9977133
+label: Zirli drift
+Y
+reader_case unclosed.yaml yaml 4 1 0 "unclosed quote" "legacy YAML sibling search" "reason=value-not-read" <<'Y'
+id: HP:9977133
+label: "Zirli bloom
+Y
+
+reader_case comment-pass.rs rust 1 1 0 "written='Zirli drift'" <<'R'
+T { id: "HP:9977133", /* label: "Zirli bloom" */ label: "Zirli drift" }
+R
+reader_case comment-mismatch.rs rust 0 1 0 "ok=1 " <<'R'
+T { id: "HP:9977133", /* label: "Zirli drift" */ label: "Zirli bloom" }
+R
+reader_case comment-missing.rs rust 3 0 1 "EMPTY SCAN" <<'R'
+T { id: "HP:9977133" /* label: "Zirli drift" */ }
+R
+reader_case comment-example.rs rust 1 1 0 "written='Zirli drift'" <<'R'
+// T { id: "HP:9977133", label: "Zirli drift" }
+R
+reader_case nested-owner.rs rust 3 0 1 "EMPTY SCAN" <<'R'
+T { child: T { label: "Zirli bloom" },
+id: "HP:9977133" }
+R
+reader_case sibling-owner.rs rust 1 1 0 "written='Zirli drift'" <<'R'
+[T { label: "Zirli drift",
+id: "HP:9977133" }, T { label: "Zirli bloom",
+}]
+R
+reader_case doc-run.rs rust 1 1 0 "written='Zirli drift'" <<'R'
+/// let t = T {
+///     id: "HP:9977133",
+///     label: "Zirli drift",
+/// };
+R
+reader_case line-args.rs rust 1 1 0 "written='Zirli drift'" <<'R'
+    // term("HP:9977133",
+    //!      "Zirli drift");
+R
+reader_case star-args.rs rust 1 1 0 "written='Zirli drift'" <<'R'
+/*
+ * term("HP:9977133",
+ *      "Zirli drift");
+ */
+R
+reader_case trailing-alone.rs rust 3 0 1 "EMPTY SCAN" <<'R'
+go(); // id: "HP:9977133",
+// label: "Zirli drift",
+R
+reader_case split-run.rs rust 3 0 1 "EMPTY SCAN" <<'R'
+// id: "HP:9977133",
+
+// label: "Zirli drift",
+R
+reader_case odd-breaks.rs rust 1 1 0 "written='Zirli drift'" <<R
+// form feed, U+2028, U+0085: $(printf 'a\014b\342\200\250  c\302\205d')
+    id: "HP:9977133",
+    label: "Zirli drift",
+R
+reader_case before-label.rs rust 1 1 0 "written='Zirli drift'" <<'R'
+        id: "HP:9977133",
+        /* note */ label: "Zirli drift",
+R
+reader_case before-id.rs rust 1 1 0 "written='Zirli drift'" <<'R'
+        /* note */ id: "HP:9977133",
+        label: "Zirli drift",
+R
+reader_case note-sibling.rs rust 1 1 1 "written='Zirli drift'" <<'R'
+        id: "HP:9977133",
+        /* note */ id: "HP:9977133",
+        label: "Zirli drift",
+R
+reader_case doc-brace.rs rust 1 1 0 "written='Zirli drift'" <<'R'
+/// T { id: "HP:9977133",
+/// note: "}",
+/// label: "Zirli drift" }
+R
+reader_case doc-message.rs rust 3 0 1 "EMPTY SCAN" <<'R'
+// assert!(x == "HP:9977133",
+//         "Zirli diagnostic");
+R
+reader_case doc-peer.rs rust 1 1 1 "written='Zirli drift'" <<'R'
+// id: "HP:9977133",
+// id: "HP:9977133",
+// label: "Zirli drift",
+R
+reader_case doc-map.rs rust 1 1 0 "written='Zirli drift'" <<'R'
+// hashmap!{ "HP:9977133" =>
+// "Zirli drift" }
+R
+reader_case doc-note.rs rust 1 1 0 "written='Zirli drift'" <<'R'
+/// id: "HP:9977133",
+/// /* label: "Zirli bloom" */
+/// label: "Zirli drift",
+R
+reader_case block-note.rs rust 1 1 0 "written='Zirli drift'" <<'R'
+/*
+ * id: "HP:9977133",
+ * /* label: "Zirli bloom" */
+ * label: "Zirli drift",
+ */
+R
+reader_case doc-trailing.rs rust 1 1 0 "written='Zirli drift'" <<'R'
+/// id: "HP:9977133", // label: "Zirli bloom"
+/// label: "Zirli drift",
+R
+reader_case literals.rs rust 1 6 0 "mismatch=1" "written='Zirli drift'" <<'R'
+let s = r#"end "#; pair("HP:9977133", "Zirli drift");
+let c = '"'; pair("HP:9977133", "Zirli drift");
+let t = "one
+two"; pair("HP:9977133", "Zirli drift");
+pair("HP:9977133", /* note */ "Zirli drift");
+pair("HP:9977133", "Zirli dr\
+  ift");
+pair("HP:9977133", r#"Zirli drift"#);
+R
+reader_case shorthand.js script 3 0 0 "EMPTY SCAN" <<'J'
+const x = { id, name: 'btn-x' };
+const y = a ? b:1 : c;
+J
+reader_case mixed.rs rust 1 2 1 "ok=1 " "written='Zirli drift'" <<'R'
+pair(r#"HP:9977133"#, "Zirli bloom");
+hashmap!{ "HP:9977133" => "Zirli drift" };
+let unused = "HP:9977133";
+R
+
+reader_case messages.rs rust 3 0 2 "EMPTY SCAN" <<'R'
+assert_eq!(actual, "HP:9977133", "Zirli diagnostic");
+assert!(actual == "HP:9977133", "Vexi diagnostic");
+R
+reader_case nested.rs rust 1 1 0 "written='Zirli drift'" <<'R'
+assert_eq!(pair("HP:9977133", "Zirli drift"), expected, "Zirli bloom");
+R
+# assert_eq!'s first comma separates the two values compared; only a later one
+# leads into the message.
+reader_case compared.rs rust 1 2 0 "mismatch=2" "written='Zirli drift'" "written='Zirli frost'" <<'R'
+assert_eq!(label_of("HP:9977133"), "Zirli drift");
+assert_eq!(Some("HP:9977133"), Some("Zirli frost"), "Vexi diagnostic");
+R
+reader_case map.rs rust 1 2 1 "ok=1 " "written='Zirli drift'" <<'R'
+hashmap!{ "HP:9977133" => "Zirli bloom", "HP:9977133" => "Zirli drift" };
+match x { "HP:9977133" => "Vexi dust", _ => "" }
+R
+reader_case parse.rs rust 1 1 0 "written='Zirli drift'" <<'R'
+pair("HP:9977133".parse().unwrap(), "Zirli drift");
+R
+reader_case wrapped.rs rust 1 1 0 "written='Zirli drift'" <<'R'
+pair(String::from("HP:9977133").as_str(), "Zirli drift");
+R
+reader_case character.rs rust 1 1 0 "written='Zirli drift'" <<'R'
+T { id: "HP:9977133", mark: '}', label: "Zirli drift" };
+R
+reader_case braces.rs rust 1 2 1 "written='Zirli drift'" "ok=1 " <<'R'
+T { id: "HP:9977133", note: "}", label: "Zirli drift" };
+T { note: "{", id: "HP:9977133", label: "Zirli {bloom}" };
+T { id: "HP:9977133", note: "}" };
+R
+
+reader_case button.ts script 3 0 1 "EMPTY SCAN" <<'J'
+const ui = { id: 'HP:9977133', name: 'btn-x' };
+J
+reader_case legacy.js script 3 0 1 "EMPTY SCAN" <<'J'
+const codes = { 'HP:9977133': 'x', // legacy
+};
+J
+reader_case names.ts script 1 4 0 "mismatch=4" "written='Vexi-blur'" "written='Zirli drift'" <<'J'
+const terms = [
+  { id: 'HP:9977133', name: 'Vexi-blur' },
+  { id: 'HP:9977133', label: 'btn-x' },
+  { id: 'HP:9977133', name: 'btn-y', label: 'Vexi mist' },
+  { 'HP:9977133': 'Zirli drift', // legacy
+  }
+];
+J
+reader_case numbers.js script 3 0 3 "EMPTY SCAN" <<'J'
+const a = { hp:1, go:2, so:2, hp:123456, go:12345678 };
+const b = a ? b:1 : c;
+const keep = ['hp:9977133', 'go:9977133', 'so:9977133'];
+J
+
+reader_case widths.ts script 4 1 2 "unresolved=1" <<'J'
+const term = { id: 'hp:42', name: 'Zirli fog' };
+const refs = ['HP:42', 'chebi:42'];
+J
+
+mkdir -p "${WORK}/components/build"
+for ext in html vue svelte; do
+  printf '%s\n' '<script>term("HP:9977133", "Zirli drift");</script>' > "${WORK}/components/page.$ext"
+done
+cp "${WORK}/components/page.html" "${WORK}/components/build/nested.HTML"
+for mode in directory direct mixed; do
+  case "$mode" in
+    directory) set -- "${WORK}/components"; want=3; read_count=0 ;;
+    direct) set -- "${WORK}/components/page.vue"; want=3; read_count=0 ;;
+    mixed) set -- "${WORK}/components" "${WORK}/nested.rs"; want=1; read_count=1 ;;
+  esac
+  run_tool --offline-map "${MAP}" --json "${WORK}/skip.json" "$@"; rc=$?
+  if [ "$rc" -eq "$want" ] && has "${WORK}/out" "files read     : $read_count" &&
+     has "${WORK}/out" "skipped files" && python3 - "${WORK}/skip.json" "${WORK}/out" "$mode" <<'PY'
+import json, sys
+j = json.load(open(sys.argv[1]))
+out = open(sys.argv[2]).read()
+paths = ["page.vue"] if sys.argv[3] == "direct" else ["build/nested.HTML", "page.html", "page.svelte", "page.vue"]
+sys.exit(not (sorted(j.get("skipped_files", [])) == paths and all(p in out for p in paths)
+              and j["script_ids"]["occurrences"] == 0))
+PY
+  then ok "component skips $mode"
+  else bad "component skips $mode" "${WORK}/out"; fi
+done
+# A folder of thousands of pages must not flood the report: ten paths, then a count.
+mkdir -p "${WORK}/manypages"; for n in $(seq 10 34); do : > "${WORK}/manypages/p$n.html"; done
+run_tool --offline-map "${MAP}" --json "${WORK}/many.json" "${WORK}/manypages"
+if [ "$(grep -c 'p[0-9][0-9]\.html' "${WORK}/out")" -eq 10 ] && has "${WORK}/out" "and 15 more" \
+   && [ "$(grep -o 'p[0-9][0-9]\.html' "${WORK}/many.json" | sort -u | wc -l)" -eq 25 ]; then
+  ok "skipped pages: ten paths and a count in the text, all of them in the JSON"
+else bad "skipped pages flood the text or are missing from the JSON" "${WORK}/out"; fi
 
 # ── network cases ────────────────────────────────────────────────────────────
 echo ""

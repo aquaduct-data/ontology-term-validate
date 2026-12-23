@@ -76,8 +76,11 @@ because a Java-shaped pattern applied to JSON matches the wrong neighbouring
 string. Rust, and JavaScript/TypeScript with Markdown, each have their own
 reader, described below.
 
-Not opened at all: `.html`, `.vue`, `.svelte`. Terms kept only there give a
-clean-looking exit 3.
+The tool skips entire `.html`, `.vue` and `.svelte` files,
+including script blocks, even when named directly. It lists relative paths
+under **skipped files** and in the JSON `skipped_files` array. Their identifiers
+are outside the scan counts. If these are the only files, the scan is empty
+(exit 3). In a mixed scan, the verdict covers only files read.
 
 Not read, but **counted**: build and dependency folders (`build`, `dist`,
 `target`, `node_modules`, `venv` and the like). When one of them holds files of
@@ -115,9 +118,28 @@ either paired at that exact position or counted in the header
 (`source: HP:…`, `target: MONDO:…`) have no label beside them, so they are
 counted there and not judged.
 
-**Limits.** Flow mappings (`{id: HP:…, label: …}`) and a label more than three
-lines from its `id:` are not paired; they are counted as unlabelled. A comment
-after an *unquoted* value is read as part of the value.
+**Limits.**
+
+- A flow mapping is paired only when `id` and `label` each start their own
+  line, at the same column. `{id: HP:…, label: …}` on one line is counted as
+  unlabelled.
+- A label more than three keys away from its `id:` is not paired; it is counted
+  as unlabelled. Comments and deeper values between them do not count.
+- A label written over several lines is read only in double quotes that open on
+  the `label:` line. In any other style the pair ends `UNRESOLVED`.
+- A tag, an anchor or an alias (`label: !!str Seizure`, `label: *name`) is read
+  as part of the label and gives a false `MISMATCH`.
+
+**Two notes on standard error.** Neither changes the exit code, so look for
+them in the log of an automatic run.
+
+- `the label nearest this id is not in its mapping, not used`: a simpler search
+  would have taken another label than the one in the same mapping, or found one
+  where the mapping has none. Look at that line of the file.
+- `using legacy YAML sibling search`: the file could not be followed (a tab in
+  the indentation, a quote or bracket that never closes, or a closing bracket
+  that was never opened), so the simpler search was used for it, or for the
+  document in it that could not be followed.
 
 ### A category beside a name
 
@@ -186,11 +208,20 @@ result as proof.
   `NM_000138.5` into a pair. `HP_0001250` is counted as unlabelled, never paired.
 - A positional argument beside an identifier is *assumed* to be its label, so
   a call that passes a gene identifier and then a transcript accession yields a
-  pair that is not one, and
-  `assert_eq!(t.id, "HP:0001250", "id must round trip")` reports the assert
-  message as a mismatched label.
+  pair that is not one. The message of an `assert_eq!` is not taken for a label.
 - Code inside comments is read, as it is by the other extractors. A wrong pair
   in a commented-out line is still reported.
+  A comment's label is never paired with an identifier outside it. In
+  commented-out code, the `id` and its label are paired only when both are
+  inside one `/* */` block, inside one trailing `//` comment, or in
+  comment-only `//` lines that follow each other with nothing between them, not
+  even an empty line. Split over several lines, they are also not paired when
+  the lines are commented twice (`// //`, or `//` inside `///`), or when prose
+  with a lone brace stands between them in a commented-out struct. Such an
+  identifier is counted as unlabelled, and the verdict can still be OK.
+- **Before 1.4.0** a label in a comment, or in a neighbouring struct, could be
+  taken for the identifier's own. A wrong label could pass as `OK` that way. If
+  you checked Rust source with an earlier version, run it again.
 - Byte and C strings (`b".."`, `br".."`, `c".."`) are bytes, not text. They are
   never paired; an identifier inside one is counted as unlabelled.
 - A string or block comment that never closes is reported in the header
@@ -198,9 +229,9 @@ result as proof.
   not paired.
 - An identifier at the end of `f("HP:..", "label", "MONDO:..")` has no label
   after it and is left unpaired — counted as unlabelled, not checked.
-- Not paired, and counted as unlabelled: `"HP:.." => "label"` map entries, an
-  identifier followed by a method call (`"HP:..".parse().unwrap(), "label"`),
-  and a `label:` field more than three lines from its `id:`.
+- Not paired, and counted as unlabelled: `"HP:.." => "label"` outside a
+  `hashmap!{ }`, such as the arm of a `match`, and a `label:` field more than
+  three lines from its `id:`.
 - A pair whose "identifier" has a lower-case unknown prefix and no digit
   (`"enable:sort"`) is set aside as not identifier-shaped, printed in the
   header and listed in the JSON report. It is not judged.
@@ -225,7 +256,8 @@ const STATES = {
 and in Markdown, link text that ends in an identifier —
 `[Ventricular septal defect HP:0001629](https://...)`, also when the line breaks
 before the identifier — and the script shapes above inside fences tagged
-`js`, `ts`, `json` or untagged.
+as JavaScript, TypeScript, JSX, TSX or JSON (`js`, `ts`, `json5` and the like)
+or untagged.
 
 Each shape is narrowed until what sits beside the identifier is a name and not
 just some text:
@@ -250,17 +282,17 @@ any case when a digit follows (`hp:0001250`).
 **Limits.** Read a `MISMATCH` from these files before acting on it.
 
 - `name` beside an identifier is taken for the term's name, so
-  `{ id: 'HP:..', name: 'btn-x' }` is reported as a mismatch.
+  `{ id: 'HP:..', name: 'Save' }` is reported as a mismatch. Only a
+  name starting `btn-` (`'btn-x'`) is skipped.
 - The comment that ends an identifier-keyed entry is taken for the name
-  whatever it says (`// legacy`, `// TODO`).
+  whatever it says (`// TODO`). Only `// legacy` is not: then the value of the
+  entry is taken for the name.
 - Markdown link text before an identifier is taken for the name
   (`[see HP:..](...)` reads as "see").
 - Not read: a pair split between two statements, `id = '...'` assignments, and
   a table from an identifier straight to its name with no comment.
 - JSX text with an apostrophe in it makes the reader lose that line, and it
   says so in the header.
-- In UI code the unlabelled count can include things that are not identifiers
-  (`{ go: 1 }` written as `go:1`). It over-counts; it does not drop.
 - An identifier with an escape in its first characters (`'HP\x3a0001250'`) is
   not counted, and one with an escape later is counted only up to the escape.
   Neither gives a pair.
@@ -303,7 +335,8 @@ identifier for lung is reported, because it may be a wrong name.
 **What this can hide.** The field-word check asks whether a term of the
 identifier's *own* ontology has that name. A field word that is the real name
 of a term in a *different* ontology, written beside the wrong identifier, is
-set aside and not reported as a mismatch. It is not silent: it is counted in
+set aside and not reported as a mismatch. A field word that is only a
+synonym of another term in the same ontology is also set aside. It is not silent: it is counted in
 the header and listed in the JSON report under `not_a_label_pairs`. **Read
 that list** when the count is not zero. A word written with a capital
 (`Source`) is always judged.
@@ -323,7 +356,8 @@ change, and every real one was kept.
                          (identifier, label, synonyms separated by |, and optionally
                          the word obsolete in a fourth column)
 --no-network             make every lookup fail, to prove fail-closed behaviour
---tolerate-unresolved    downgrade exit 4 to 0; pairs are still printed as UNRESOLVED
+--tolerate-unresolved    downgrade exit 4 to 0 when only lookups failed; pairs are still printed
+                         as UNRESOLVED. A label that could not be read still exits 4
 --timeout <seconds>      per-request timeout (default 25)
 ```
 
@@ -368,8 +402,9 @@ other text beside it is a `MISMATCH`.
 ./ontology-term-validate-selftest.sh
 ```
 
-170 cases: 166 run offline against a fixed map (`--offline-map`) and 4 make
-live lookups when the network is available. One of the offline cases runs the
+Most cases run offline against a fixed map (`--offline-map`); 4 make live
+lookups when the network is available. The `SELFTEST SUMMARY` line gives
+the counts. One of the offline cases runs the
 YAML sample above exactly as printed. Every classification has a case that **plants the defect
 and requires the tool to report it**, so a passing suite means the detector
 still bites.
