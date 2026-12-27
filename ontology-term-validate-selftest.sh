@@ -22,6 +22,10 @@ set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TOOL="${OTV_TOOL:-${HERE}/ontology-term-validate.sh}"
+case "$TOOL" in
+  /*) ;;
+  *) TOOL="$PWD/$TOOL" ;;  # the generator runs from the temporary directory
+esac
 OFFLINE_ONLY=0
 [ "${1:-}" = "--offline-only" ] && OFFLINE_ONLY=1
 
@@ -203,11 +207,16 @@ if [ $rc -eq 4 ] && has "${WORK}/out" "unknown-prefix:ZZZNOTANONTOLOGY" && has "
   ok "unknown prefix -> exit 4, unknown-prefix reason, ok=0"
 else bad "unknown prefix should be UNRESOLVED (got exit ${rc})" "${WORK}/out"; fi
 
-# 10 — --tolerate-unresolved downgrades the exit code but still PRINTS unresolved
-run_tool --offline-map "${MAP}" --tolerate-unresolved "${WORK}/unresolved"; rc=$?
+# 10 — --tolerate-unresolved downgrades the exit code but still PRINTS unresolved.
+#      It forgives an unknown prefix; a term the service says does not exist is not forgiven.
+run_tool --offline-map "${MAP}" --tolerate-unresolved "${WORK}/unknownprefix"; rc=$?
 if [ $rc -eq 0 ] && has "${WORK}/out" "unresolved=1" && has "${WORK}/out" "OK-WITH-UNRESOLVED"; then
   ok "--tolerate-unresolved -> exit 0 but unresolved=1 still reported"
 else bad "--tolerate-unresolved behaviour wrong (got exit ${rc})" "${WORK}/out"; fi
+run_tool --offline-map "${MAP}" --tolerate-unresolved "${WORK}/unresolved"; rc=$?
+if [ $rc -eq 4 ] && has "${WORK}/out" "unresolved=1" && has "${WORK}/out" "VERDICT CANNOT-DETERMINE" && hasnt "${WORK}/out" "OK-WITH-UNRESOLVED"; then
+  ok "--tolerate-unresolved does not forgive a term the service says does not exist -> exit 4"
+else bad "--tolerate-unresolved forgave a missing term (got exit ${rc})" "${WORK}/out"; fi
 
 # 10b — tolerance covers lookup failures only, even in a mixed scan.
 cat > "${WORK}/unread.yaml" <<'Y'
@@ -2090,8 +2099,15 @@ reader_case() { # fixture, reader, exit, paired, unchecked, expected output...
   if [ "$rc" -eq "$want" ] && python3 - "${WORK}/reader.json" "${WORK}/out" "$reader" "$pairs" "$unchecked" "${WORK}/$file" <<'PY'
 import json, re, sys
 report, output, reader, paired, unchecked, source = sys.argv[1:]
-counts = json.load(open(report))[reader + "_ids"]
-truth = len(re.findall(r"(?:HP|hp|go|so):9977133|(?:HP|hp|chebi):42", open(source).read()))
+data = json.load(open(report))
+counts = data[reader + "_ids"]
+if source.endswith("/escapes.obo"):
+    assert [row["written"] for row in data["rows"]] == ["dew!\nblue {mist}"]
+if source.endswith("/quoted_apostrophe.yaml"):
+    assert [row["written"] for row in data["rows"]] == ["Kivo's mist"]
+truth = len(re.findall(r"HP:0001250|(?:HP|hp|go|so):9977133|(?:HP|hp|chebi):42|X:[1-9]|R:51", open(source).read()))
+if source.endswith("/adjacent.py"):
+    truth += 1  # HP:9977133 split across the comment
 m = re.search(r"unlabelled ids : (\d+) distinct.*?(?:\[(\d+) occurrences\])?\n", open(output).read())
 header = int(m[2] or m[1]) if m else 0
 sys.exit(not (counts["occurrences"] == truth == int(paired) + int(unchecked)
@@ -2100,6 +2116,666 @@ PY
   then ok "reader verdict and accounting $file"
   else bad "reader verdict or accounting $file" "${WORK}/out"; fi
 }
+# Code reader cases
+reader_case comparison-split.java java 1 1 0 "comparison-split.java:1" "Fits" <<'C'
+if (n < of("HP:0001250",
+           "Fi" + "ts").size() && m > (k)) {}
+C
+reader_case comparison-if.java java 1 1 0 "Fits" <<'C'
+if (n < of("HP:0001250", "Fits").size() && m > (k)) {}
+C
+reader_case comparison-return.java java 1 1 0 "Fits" <<'C'
+return n < of("HP:0001250", "Fits").size() || m > (k);
+C
+reader_case comparison-args.java java 1 1 0 "Fits" <<'C'
+g(a < x, of("HP:0001250", "Fits"), b > (c));
+C
+reader_case comparison-lines.kt kt 1 1 0 "comparison-lines.kt:2" <<'C'
+i < n
+of("HP:0001250", "Fits")
+m > (k)
+C
+reader_case comparison-when.kt kt 1 1 0 "Fits" <<'C'
+when { n < of("HP:0001250", "Fits").size -> (1) }
+C
+for ext in java kt; do
+  reader_case "two-terms.$ext" "$ext" 1 2 0 "ok=1 " "mismatch=1 " <<'C'
+b.setId("HP:0001250").setLabel("Fits").setId("HP:9977133").setLabel("Zirli bloom")
+C
+  reader_case "call-edge.$ext" "$ext" 3 0 1 <<'C'
+/* of("HP:0001250", "*/ + /*") */
+C
+done
+reader_case call-edge.py py 3 0 1 <<'C'
+x = 'of("HP:0001250", "' + '")'
+C
+reader_case nested-template.kt kt 1 1 0 'Fits $kind' <<'C'
+val label = "${of("HP:0001250", "Fits $kind")}"
+C
+reader_case multiline-chain.java java 1 2 0 "multiline-chain.java:1" "ok=1 " <<'C'
+b.setId("HP:0001250")
+ .setLabel("Fits").setId("HP:9977133")
+ .setLabel("Zirli bloom");
+C
+reader_case setter.py py 1 1 0 "Fits" <<'C'
+b.setId("HP:0001250").setLabel("Fits")
+C
+reader_case pattern.py py 1 1 0 "pattern.py:2" "Fits" <<'C'
+match x:
+    case ("HP:0001250", "Fits"):
+        pass
+C
+reader_case first.py py 1 3 0 "first.py:1" "mismatch=1 " <<'C'
+of("HP:0001250", "Fits")
+of("HP:0001250", "Fits")
+of("HP:0001250", "Fits")
+C
+reader_case physical.py py 1 1 0 "physical.py:2" <<'C'
+a = """line\nline
+OntologyClass("HP:0001250", "Fits")
+more
+"""
+C
+for ext in java kt; do
+  reader_case "setter-name.$ext" "$ext" 1 1 0 "Fits" "!label deferred to name: 1" <<'C'
+b.setId("HP:0001250").setLabel("Fits").setName("Seizure")
+C
+done
+reader_case embedded.java java 1 1 0 "embedded.java:3" <<'C'
+String example = """
+    {
+      "id": "HP:0001250",
+      "label": "Fits"
+    }
+    """;
+C
+reader_case embedded.kt kt 1 1 0 "embedded.kt:2" <<'C'
+val example = """
+    id: "HP:0001250"
+    label: "Fits"
+"""
+C
+reader_case embedded.py py 1 1 0 "embedded.py:3" <<'C'
+é = """
+example:
+  id: "HP:0001250"
+  label: "Fits"
+"""
+C
+reader_case docstring.py py 1 1 0 "docstring.py:3" <<'C'
+def f():
+    """
+    OntologyClass("HP:0001250", "Fits")
+    """
+C
+reader_case edges.py py 3 0 3 <<'C'
+a = ("id: HP:0001250\n" "label: Fits")
+b = """id: HP:0001250
+"""
+# label: Fits
+# id: HP:0001250
+# label: Fits
+C
+for ext in java kt; do
+  reader_case "edges.$ext" "$ext" 3 0 3 <<'C'
+consume("id: HP:0001250\n" + "label: Fits");
+// id: HP:0001250
+// label: Fits
+/* id: HP:0001250 */
+/* label: Fits */
+C
+  reader_case "comment.$ext" "$ext" 1 1 0 "comment.$ext:2" <<'C'
+/*
+ id: "HP:0001250"
+ label: "Fits"
+ */
+C
+done
+reader_case generic.java java 1 3 0 "mismatch=3 " <<'C'
+new Pair<>("HP:0001250", "Fits");
+new SimpleEntry<String, String>("HP:0001250", "Spasms");
+new Pair<Map<String, List<String>>, String>("HP:0001250", "Mist");
+C
+reader_case generic.kt kt 1 1 0 "mismatch=1 " <<'C'
+Term<String>("HP:0001250", "Fits")
+C
+for ext in java kt; do
+  reader_case "comparison.$ext" "$ext" 3 0 1 <<'C'
+a < b && c > d;
+track("HP:0001250", a < b, "Fits");
+C
+done
+reader_case name.py py 1 1 0 "mismatch=1 " "Fits" "label deferred to name: 1" <<'C'
+{"id": "HP:0001250", "label": "Seizure", "name": "Fits"}
+C
+reader_case category.py py 0 1 0 "ok=1 " "label deferred to name: 1" <<'C'
+{"id": "HP:0001250", "label": "Phenotype", "name": "Seizure"}
+C
+reader_case category.kt kt 0 2 0 "label deferred to name: 2" <<'C'
+Node(id="HP:0001250", label="Phenotype", name="Seizure")
+term { id="HP:0001250"; label="Phenotype"; name="Seizure" }
+C
+for ext in java kt py proto rst; do
+  reader_case "sites.$ext" "$ext" 0 1 2 "ok=1 " "NOT checked [2 occurrences]" <<'C'
+ontologyClass("HP:9977133", "Zirli bloom")
+bare("HP:9977133")
+bare("HP:9977133")
+C
+done
+reader_case distinct.json json 1 1 2 "distinct.json:2" "mismatch=1 " <<'C'
+[{"id":"HP:9977133", "name":"Zirli drift"},
+ {"id":"HP:9977133", "label":"Zirli mist"},
+ {"id":"HP:9977133", "child":{"label":"Zirli mist"}}]
+C
+python3 - > "$WORK/deep-input" <<'PY'
+print('[' * 1200 + '{')
+print('  "id": "HP:0001250",')
+print('  "label": "Fits"')
+print('}' + ']' * 1200)
+PY
+reader_case deep.json json 1 1 0 "nesting too deep, using line patterns" "deep.json:2" "Fits" "!Traceback" < "$WORK/deep-input"
+reader_case damaged.json json 1 1 1 "damaged.json:" "cannot parse JSON" <<'C'
+[{"id":"HP:9977133","label":"Zirli mist"}, ontologyClass("HP:9977133", "Zirli mist")
+C
+reader_case trailing.json json 1 1 0 "trailing.json:2" "using line patterns" <<'C'
+{
+  "id": "HP:0001250",
+  "label": "Fits",
+}
+C
+reader_case documents.json json 1 2 0 "documents.json:6" "ok=1 " "using line patterns" <<'C'
+{
+  "id": "HP:0001250",
+  "label": "Seizure"
+}
+{
+  "id": "HP:0001250",
+  "label": "Fits"
+}
+C
+for ext in java kt; do
+  reader_case "stray.$ext" "$ext" 1 2 0 "stray.$ext:2" "ok=1 " "using line patterns" <<'C'
+ontologyClass("HP:0001250", "Seizure");
+newTerm("HP:0001250", "Fits");
+}
+C
+done
+reader_case duplicate-label.json json 1 1 0 "Fits" <<'C'
+{"id":"HP:0001250","label":"Seizure","label":"Fits"}
+C
+reader_case duplicate.json json 1 1 1 "duplicate.json:2" "Fits" <<'C'
+{"id":"HP:9977133",
+ "id":"HP:0001250","label":"Fits"}
+C
+reader_case nonstring.json json 4 1 0 "value-not-read" <<'C'
+{"id":"HP:9977133","label":["Zirli bloom"]}
+C
+# 1.5.0 reported these multiline values as unread source fragments.
+reader_case expressions.py py 1 2 0 "ok=1 " "mismatch=1 " "unresolved=0 " <<'C'
+a = {"child": 1,
+     "id": "HP:0001250",
+     "label": "Sei" + "zure"}
+b = {"child": 1,
+     "id": "HP:0001250",
+     "label": 'Fi' 'ts',  # trailing comment
+}
+C
+reader_case objects.py py 1 4 0 "ok=1 " "mismatch=3 " <<'C'
+é = {"id": "HP:9977133", "label": "Zirli drift"}
+outer = {"label": "Zirli " "bloom", "child": Node(
+    id='HP:9977133', label='Zirli' + ' fog'), "id": 'HP:9977133'}
+api.ontologyClass('HP:9977133',
+                  "Zirli " + "haze")
+C
+reader_case computed-key.py py 1 1 0 "Fits" <<'C'
+d = {KEY: 1, "id": "HP:0001250", "label": "Fits"}
+C
+reader_case number-key.py py 1 1 0 "Fits" <<'C'
+d = {1: "x", "id": "HP:0001250", "label": "Fits"}
+C
+reader_case spread.py py 1 1 0 "mismatch=1 " <<'C'
+d = {**base, "id": "HP:0001250", "label": "Fits"}
+C
+reader_case repeated.py py 1 1 0 "Fits" "label deferred to name: 1" <<'C'
+d = {"id":"HP:0001250", "name":"Seizure", "label":"Phenotype", "name":"Fits"}
+C
+reader_case repeated.json json 1 1 0 "Fits" "label deferred to name: 1" <<'C'
+{"id":"HP:0001250", "name":"Seizure", "label":"Phenotype", "name":"Fits"}
+C
+reader_case separate.py py 1 2 4 "mismatch=2 " <<'C'
+a = [{'id': 'HP:9977133'}, {'label': 'Zirli mist'}]
+b = Node(id='HP:9977133', child=Node(label='Zirli mist'))
+c = track("HP:9977133", "Zirli mist", flag)
+e = {"id":"HP:9977133", "label":"Zirli mist", "label":"Zirli bloom"}
+s = 'ontologyClass("HP:9977133", "Zirli mist")'
+# ontologyClass("HP:9977133", "Zirli fog")
+C
+reader_case template.py py 4 3 0 "unresolved=3 " "value-not-read" <<'C'
+a = {"id":"HP:9977133", "label": "Zirli " + kind + " fog"}
+b = Node(label=f'Zirli {kind}', id='HP:9977133')
+c = ontologyClass('HP:9977133', 'Zirli %s' % kind)
+C
+reader_case legacy.py py 1 1 1 "legacy.py:" "using line patterns" "mismatch=1 " <<'C'
+print ontologyClass("HP:9977133", "Zirli mist")
+print "HP:9977133"
+C
+reader_case issue.java java 1 2 1 "ok=1 " "mismatch=1 " <<'C'
+x.setId("HP:42"); y.setId("HP:9977133").setLabel("Zirli bloom"); ontologyClass("HP:9977133",
+ "Zirli mist");
+C
+for ext in java kt; do
+  reader_case "calls.$ext" "$ext" 1 4 0 "ok=1 " "mismatch=3 " <<'C'
+ontologyClass(/* ] " */ "HP:9977133", // ("label")
+    "Zirli" + " \u0062loom");
+a.setLabel("Zirli " + "mist").setOther('"').setId("HP:9977133");
+b.setId("HP:9977133")
+ .setChild(c.setId("HP:9977133").setLabel("Zirli snow"))
+ /* " }) */ .setLabel("Zirli \"mist\"");
+C
+  reader_case "boundary.$ext" "$ext" 1 3 5 "mismatch=2 " <<'C'
+a.setId("HP:9977133"); b.setLabel("Zirli mist");
+a.setId("HP:9977133").build().setLabel("Zirli mist");
+a.setId("HP:9977133").setChild(b.setLabel("Zirli mist"));
+a.setId("HP:9977133").setLabel("Zirli mist").setId("HP:42");
+track("HP:9977133", "Zirli mist", flag);
+consume("ontologyClass(\"HP:9977133\", \"Zirli mist\")");
+// ontologyClass("HP:9977133", "Zirli fog")
+C
+  reader_case "dynamic.$ext" "$ext" 4 2 0 "unresolved=2 " "value-not-read" <<'C'
+a.setId("HP:9977133").setLabel("Zirli " + color + " bloom");
+ontologyClass("HP:9977133", format("Zirli %s", kind));
+C
+  reader_case "block.$ext" "$ext" 1 2 0 "ok=1 " "block.$ext:2" <<'C'
+consume("""
+    ontologyClass("HP:9977133", "Zirli mist")
+    """);
+ontologyClass("HP:9977133", """
+    Zirli bloom
+    """);
+C
+done
+reader_case named.kt kt 1 3 0 "ok=1 " "mismatch=2 " <<'C'
+Node(label = "Zirli mist", child = Node(id = "HP:9977133", label = "Zirli bloom"),
+    id = "HP:9977133")
+term {
+    id = "HP:9977133"
+    child { label = "Zirli bloom" }
+    label = "Zirli " + "haze"
+}
+C
+reader_case separate.kt kt 3 0 5 <<'C'
+Node(id = "HP:9977133", child = Node(label = "Zirli mist"))
+term { id = "HP:9977133" }; term { label = "Zirli mist" }
+term { id = "HP:9977133"; child { label = "Zirli mist" } }
+term { id = "HP:9977133"; id = "HP:42"; label = "Zirli mist" }
+C
+reader_case computed.kt kt 4 2 0 "unresolved=2 " <<'C'
+term { label = """Zirli $color"""; id = "HP:9977133" }
+Node(id = "HP:9977133", label = "Zirli ${format("}")}")
+C
+for ext in py java kt; do
+  reader_case "decoded.$ext" "$ext" 0 1 0 "ok=1 " <<'C'
+g("HP:0001250", "\u0053eizure");
+C
+  reader_case "general.$ext" "$ext" 1 2 0 "ok=1 " "mismatch=1 " <<'C'
+names.put("HP:9977133", "Zirli mist");
+g("HP:9977133", "Zirli " + "bloom");
+C
+  reader_case "computed-call.$ext" "$ext" 4 2 6 "unresolved=2 " "value-not-read" <<'C'
+ontologyClass("HP:9977133", "Zirli " + kind);
+makeTerm("HP:9977133", format("Zirli %s", kind));
+makeTerm("HP:9977133", List.of("HP:42"));
+makeTerm("HP:9977133", kind);
+makeTerm("HP:9977133", 5);
+makeTerm("HP:9977133", "  " + kind);
+track("HP:9977133", "Zirli " + kind);
+C
+done
+# The identifier comes into being only after joining or decoding.
+for ext in py java kt json; do
+  if [ "$ext" = json ]; then
+    printf '%s\n' '{"id":"HP\u003a9977133","label":"Zirli bloom"}' > "$WORK/split.json"
+  else
+    printf '%s\n' 'g("HP:" + "9977133", "Zirli \u0062loom")' > "$WORK/split.$ext"
+  fi
+  run_tool --offline-map "$MAP" --json "$WORK/split.report" "$WORK/split.$ext"
+  if [ $? -eq 0 ] && python3 - "$WORK/split.report" "$ext" <<'PYTHON'
+import json, sys
+data = json.load(open(sys.argv[1]))
+assert data[sys.argv[2] + "_ids"] == dict(occurrences=1, paired=1, unchecked=0)
+assert [(r["written"], r["verdict"]) for r in data["rows"]] == [("Zirli bloom", "OK")]
+PYTHON
+  then ok "decoded strings in $ext"
+  else bad "decoded strings in $ext" "$WORK/out"; fi
+done
+run_tool --offline-map "$MAP" --tolerate-unresolved "$WORK/template.py" "$WORK/computed.kt" "$WORK/dynamic.java"
+if [ $? -eq 4 ] && has "$WORK/out" "unresolved=7 "; then
+  ok "tolerance cannot excuse computed labels"
+else bad "tolerance for computed labels" "$WORK/out"; fi
+reader_case branches.kt kt 3 0 1 <<'C'
+term {
+    if (flag)
+        id = "HP:9977133"
+    else
+        label = "Zirli mist"
+}
+C
+reader_case adjacent.py py 0 1 1 "ok=1 " <<'C'
+node = Node(id=("HP:"  # HP:42
+                "9977133"), label="Zirli bloom")
+C
+# End code reader cases
+if [ ! -f "$HERE/code-reader-fuzz.py" ]; then
+  echo "  NOT RUN  generated code reader cases (generator absent)"
+elif (cd "$WORK" && python3 "$HERE/code-reader-fuzz.py" "$TOOL" --cases 50) > "$WORK/fuzz.out" 2>&1; then
+  ok "code readers agree with the plan for 300 generated files"
+else bad "generated code reader cases" "$WORK/fuzz.out"; fi
+printf 'X:1\tdessert biome\nX:2\tmist biome\nX:3\tlinks to\n' >> "$MAP"
+original_map="$MAP"
+MAP="$WORK/relations.tsv"
+printf 'X:1\twet mist\nX:2\twater\nR:51\thas part\nX:4\tpart of speech\n' > "$MAP"
+reader_case relations.obo obo 0 4 2 "ok=3 " <<'O'
+[Term]
+id: X:1
+name: wet mist
+relationship: R:51 X:2 ! has part water
+intersection_of: R:51 X:2 ! has part water
+
+[Typedef]
+id: R:51
+name: has part
+O
+reader_case wrong-target.obo obo 1 4 2 "mismatch=1" "ok=2 " "written='fog'" <<'O'
+[Term]
+id: X:1
+name: wet mist
+relationship: R:51 X:2 ! has part fog
+intersection_of: R:51 X:2 ! has part fog
+
+[Typedef]
+id: R:51
+name: has part
+O
+reader_case unknown-relation.obo obo 3 0 3 "EMPTY SCAN" <<'O'
+relationship: R:51 X:2 ! water
+intersection_of: part_of X:2 ! water
+O
+reader_case short-word.obo obo 0 1 0 "ok=1 " <<'O'
+relationship: part_of X:2 ! part of water
+O
+reader_case whole-name.obo obo 0 2 0 "ok=1 " <<'O'
+relationship: part_of X:4 ! part of speech
+[Term]
+id: X:4
+name: part of speech
+O
+reader_case old-style.obo obo 0 2 1 "ok=2 " <<'O'
+[Typedef]
+id: R:51
+name: has part
+relationship: R:51 X:2 ! water
+O
+printf 'X:5\tdew! blue {mist}\n' >> "$MAP"
+reader_case qualifiers.obo obo 0 3 0 "ok=2 " <<'O'
+is_a: X:2 {shade="blue ! } fog"} ! water
+intersection_of: X:1 {shade="blue"} ! wet mist
+relationship: has_part X:2 {shade="blue"} ! has part water
+O
+reader_case escapes.obo obo 0 2 0 "ok=1 " <<'O'
+[Term]
+id: X:5
+name: dew\!\nblue \{mist\} {shade="blue"} ! ignored
+is_a: X:5 ! dew\!\nblue \{mist\}
+O
+reader_case references.obo obo 0 5 0 "ok=1 " <<'O'
+disjoint_from: X:2 ! water
+union_of: X:2 ! water
+equivalent_to: X:2 ! water
+replaced_by: X:2 ! water
+consider: X:2 ! water
+O
+reader_case metadata.obo obo 3 0 6 "EMPTY SCAN" <<'O'
+property_value: R:51 X:2 ! has part water
+property_value: X:2 ! water
+xref: X:2 "water"
+def: "X:2 ! water" []
+synonym: "X:2 ! water" EXACT []
+O
+# Even malformed, unquoted metadata does not supply a term name.
+reader_case unquoted-metadata.obo obo 3 0 2 "EMPTY SCAN" <<'O'
+def: X:2 ! water
+synonym: X:2 ! water
+O
+reader_case instance.obo obo 0 2 1 "ok=2 " <<'O'
+[Instance]
+id: X:1
+name: wet mist
+instance_of: X:2 ! water
+alt_id: X:4
+O
+reader_case typedef.obo obo 1 1 0 "written='wrong part'" <<'O'
+[Typedef]
+id: R:51
+name: wrong part
+O
+reader_case named-word.obo obo 0 1 0 "ok=1 " <<'O'
+[Typedef]
+id: holds
+name: has part
+relationship: holds X:2 ! has part water
+O
+for format in txt yaml md; do
+  reader="$format"
+  [ "$format" = md ] && reader=script
+  reader_case "ambiguous.$format" "$reader" 3 0 4 "EMPTY SCAN" <<'O'
+relationship: R:51 X:2 ! has part water
+intersection_of: R:51 X:2 ! water
+O
+done
+printf 'X:6\thas part water\nX:7\thas particle\n' >> "$MAP"
+reader_case bare.obo obo 0 1 0 "ok=1 " <<'O'
+X:2 ! water
+O
+reader_case header-comment.obo obo 0 1 0 "ok=1 " <<'O'
+[Term] ! mist
+id: X:2
+name: water
+O
+reader_case compact.obo obo 0 1 0 "ok=1 " <<'O'
+is_a: X:2! water
+O
+reader_case conflict.obo obo 1 2 2 "mismatch=1" <<'O'
+[Typedef]
+id: R:51
+name: holds
+[Typedef]
+id: R:51
+name: has part
+relationship: R:51 X:2 ! has part water
+O
+reader_case known-whole.obo obo 0 3 1 "ok=2 " <<'O'
+[Typedef]
+id: R:51
+name: has part
+[Term]
+id: X:6
+name: has part water
+relationship: R:51 X:6 ! has part water
+O
+reader_case escaped-prefix.obo obo 0 1 0 "ok=1 " <<'O'
+[Typedef]
+id: holds
+name: has\! part
+relationship: holds X:2 ! has\! part water
+O
+reader_case boundary.obo obo 0 2 1 "ok=2 " <<'O'
+[Typedef]
+id: R:51
+name: has part
+relationship: R:51 X:7 ! has particle
+O
+printf 'X:8\tGlint! bloom\n' >> "$MAP"
+reader_case punctuation.obo obo 0 1 0 "ok=1 " <<'O'
+[Term]
+id: X:8
+name:Glint! bloom
+O
+reader_case suffix.obo obo 0 1 0 "ok=1 " <<'O'
+is_a: X:2 ! water {shade="mist"}
+O
+MAP="$original_map"
+reader_case neighbour.tsv tsv 1 4 1 "unresolved=1" "reason=row-not-read" "mismatch=1" "ok=2 " "written='mist biome'" <<'T'
+# X:2
+object_label	subject_id	predicate_label	object_id	subject_label	predicate_id
+"mist biome"	"X:1"	links to	X:2	mist biome	X:3
+	X:1
+T
+reader_case unknown.tsv tsv 3 0 2 "EMPTY SCAN" <<'T'
+left	right
+X:1	X:2
+T
+reader_case quoted-note.tsv tsv 0 1 1 "ok=1 " <<'T'
+note	label	id
+"a	""b"""	dessert biome	X:1
+		X:2
+T
+printf 'id\tlabel\r\nX:2\t"mist biome"\r\n' > "$WORK/crlf"
+reader_case windows.tsv tsv 0 1 0 "ok=1 " < "$WORK/crlf"
+reader_case stanza.obo obo 1 4 3 "ok=3 " "mismatch=1" "written='dessert biome'" <<'O'
+[Term]
+id: X:2
+name: dessert biome
+relationship: X:3 X:1 ! dessert biome {source="mist"}
+[Term]
+id: X:1
+[Term]
+name: mist biome
+[Typedef]
+id: X:3
+name: links to
+! X:1 ! ignored
+[Term]
+name: mist biome
+id: X:2
+O
+reader_case bang.yaml yaml 0 1 1 "ok=1 " <<'Y'
+- is_a: "X:1 ! dessert biome" # X:3 ! other
+Y
+reader_case bang.md script 3 0 2 "EMPTY SCAN" <<'M'
+relationship: X:3 X:2 ! mist biome
+M
+reader_case bang.txt txt 1 1 1 "written='mist biome!'" <<'T'
+X:1 ! mist biome! {shade="blue"}
+X:2 !
+T
+reader_case lead_in.yaml yaml 3 0 1 "EMPTY SCAN" <<'Y'
+description: 'A place of the kind listed,
+  for example Zirli bloom [HP:9977133]; or any other.'
+Y
+reader_case dessert.yaml yaml 1 1 0 "mismatch=1" "written='dessert biome'" <<'Y'
+- value: "dessert biome [X:2]"
+Y
+reader_case scalars.yaml yaml 0 6 1 "ok=2 " <<'Y'
+- dessert biome [X:1]
+- 'mist biome [X:2]' # dessert biome [X:2]
+- value: dessert biome [X:1];mist biome [X:2],dessert biome [X:1]
+- note: |
+    mist biome [X:2]
+Y
+reader_case cells.md script 0 5 5 "ok=2 " <<'M'
+1. mist biome [X:2]
+| dessert biome [X:1] |mist biome [X:2]|
+dessert biome [X:1];mist biome [X:2]
+See mist biome [X:2] in the glossary.
+dessert biome [X:1](#fog)
+[X:2 mist biome]
+<!-- mist biome [X:2] -->
+mist biome [X:2] and other things
+M
+reader_case synonym.md script 1 1 0 "written='mist [cloud] biome'" <<'M'
+- mist [cloud] biome [X:1]
+M
+printf "X:4\tZïn, pale\nX:5\tKivo's mist\nX:6\tVéxi\n" >> "$MAP"
+reader_case comma.yaml yaml 0 1 0 "ok=1 " <<'Y'
+- Zïn, pale [X:4]
+Y
+reader_case comma.md script 0 2 0 "ok=2 " <<'M'
+Zïn, pale [X:4] , mist biome [X:2]
+M
+reader_case missing.md script 3 0 1 "EMPTY SCAN" <<'M'
+- [X:1]
+M
+reader_case prose.md script 3 0 1 "EMPTY SCAN" <<'M'
+See mist biome [X:2]
+M
+reader_case quoted_apostrophe.yaml yaml 0 1 0 "ok=1 " <<'Y'
+- 'Kivo''s mist [X:5]'
+Y
+reader_case accent.txt txt 1 1 0 "mismatch=1" <<'T'
+X:6 ! Vöxi
+T
+reader_case short.md script 1 2 0 "mismatch=2" <<'M'
+a [X:1];b [X:2]
+M
+reader_case mixed.md script 0 2 0 "ok=2 " <<'M'
+X:1 ! dessert biome;mist biome [X:2]
+M
+reader_case comment.yaml yaml 3 0 1 "EMPTY SCAN" <<'Y'
+# dessert biome [X:1]
+Y
+reader_case fenced.md script 3 0 1 "EMPTY SCAN" <<'M'
+~~~text
+mist biome [X:2]
+~~~
+M
+reader_case repeated.txt txt 0 2 0 "ok=2 " <<'T'
+X:1 ! dessert biome, X:2 ! mist biome
+T
+reader_case fallback.obo obo 0 1 0 "ok=1 " <<'O'
+[Term]
+id: X:1 ! dessert biome
+O
+reader_case quoted_comment.tsv tsv 0 1 1 "ok=1 " <<'T'
+# X:2	"
+id	label
+X:1	dessert biome
+T
+reader_case prose_comma.md script 0 1 0 "ok=1 " <<'M'
+For example, mist biome [X:2]
+M
+reader_case inline.md script 3 0 2 "EMPTY SCAN" <<'M'
+[X:1 ! dessert biome](#fog)
+We observed mist biome [X:2].
+M
+reader_case stray.txt txt 3 0 1 "EMPTY SCAN" <<'T'
+#X:1 ! dessert biome
+T
+reader_case table.md script 0 1 0 "ok=1 " <<'M'
+| X:1 ! dessert biome | more |
+M
+reader_case decorated.yaml yaml 0 1 0 "ok=1 " <<'Y'
+- value: "mist\u0020biome [X:2]"
+Y
+reader_case html_comment.md script 3 0 1 "EMPTY SCAN" <<'M'
+<!-- X:1 ! dessert biome -->
+M
+reader_case multiline_comment.md script 3 0 1 "EMPTY SCAN" <<'M'
+<!--
+mist biome [X:2]
+-->
+M
+reader_case trailing.txt txt 0 1 1 "ok=1 " <<'T'
+X:1 ! dessert biome # X:2
+T
+reader_case competing.txt txt 3 0 2 "EMPTY SCAN" <<'T'
+X:1 ! X:2 ! mist biome
+T
+reader_case bracket_link.md script 3 0 1 "EMPTY SCAN" <<'M'
+mist biome [X:2](#fog)
+M
+reader_case disabled.txt txt 3 0 1 "EMPTY SCAN" <<'T'
+// X:1 ! dessert biome
+T
 for tail in '}' '],'; do
   reader_case flow.yaml yaml 1 2 0 "written='Zirli drift'" "ok=1 " <<Y
 control:
@@ -2763,6 +3439,1404 @@ if [ "$(grep -c 'p[0-9][0-9]\.html' "${WORK}/out")" -eq 10 ] && has "${WORK}/out
    && [ "$(grep -o 'p[0-9][0-9]\.html' "${WORK}/many.json" | sort -u | wc -l)" -eq 25 ]; then
   ok "skipped pages: ten paths and a count in the text, all of them in the JSON"
 else bad "skipped pages flood the text or are missing from the JSON" "${WORK}/out"; fi
+
+# ── where a name starts: carried-on text, headings, notes, a byte order mark ──
+# The names here are the real ones: "soil", "biome".
+original_map="$MAP"
+MAP="$WORK/shapes.tsv"
+printf 'X:1\tsoil\nX:2\tbiome\nX:3\trhizosphere\nX:4\topen temperate forest biome\nX:5\tmitochondrion\nX:6\tcell\nX:7\tgarden\nX:8\tkettle\n' > "$MAP"
+# A line that carries on an earlier scalar or paragraph gives no name of its own.
+reader_case carried.yaml yaml 3 0 1 "EMPTY SCAN" <<'Y'
+description: The sample was taken
+  in biome [X:2].
+Y
+reader_case carried-folded.yaml yaml 3 0 1 "EMPTY SCAN" <<'Y'
+description: >
+  The sample was taken
+  in biome [X:2].
+Y
+reader_case carried-literal.yaml yaml 3 0 1 "EMPTY SCAN" <<'Y'
+- note: |
+    The sample was taken
+    in biome [X:2].
+Y
+reader_case carried-item.yaml yaml 3 0 1 "EMPTY SCAN" <<'Y'
+- open temperate forest
+  biome [X:4].
+Y
+reader_case carried-quoted.yaml yaml 3 0 1 "EMPTY SCAN" <<'Y'
+description: "The sample was taken
+  in biome [X:2]."
+Y
+# After a separator on the same line a name begins again.
+reader_case carried-separator.yaml yaml 0 1 0 "ok=1 " <<'Y'
+description: The sample was taken
+  in the garden; biome [X:2]
+Y
+reader_case below-key.yaml yaml 3 0 1 "EMPTY SCAN" <<'Y'
+description:
+  Samples of the
+  rich soil [X:1].
+Y
+reader_case first-of-block.yaml yaml 0 1 0 "ok=1 " <<'Y'
+- note: |
+    biome [X:2]
+Y
+reader_case wrapped.md script 3 0 1 "EMPTY SCAN" <<'M'
+open temperate forest
+biome [X:4].
+M
+reader_case wrapped-separator.md script 0 1 1 "ok=1 " <<'M'
+the garden is wet
+soil [X:1] | biome [X:2]
+M
+reader_case wrapped-item.md script 3 0 1 "EMPTY SCAN" <<'M'
+- open temperate forest
+  biome [X:4].
+M
+reader_case after-blank.md script 0 1 0 "ok=1 " <<'M'
+the garden is wet
+
+biome [X:2]
+M
+# A key may have spaces in it; a Markdown heading is a start.
+reader_case spaced-key.yaml yaml 0 1 0 "ok=1 " <<'Y'
+Broad scale: soil [X:1]
+Y
+reader_case heading.md script 0 1 0 "ok=1 " <<'M'
+## kettle [X:8]
+M
+reader_case heading-closed.md script 1 1 0 "mismatch=1" "written='kettle'" <<'M'
+### kettle [X:7] ###
+M
+reader_case heading-then-text.md script 0 2 0 "ok=2 " <<'M'
+# soil [X:1]
+biome [X:2]
+M
+# xref comments are not the name of a term; a byte order mark costs nothing.
+reader_case xref.obo obo 0 1 1 "ok=1 " <<'O'
+[Term]
+id: X:5
+name: mitochondrion
+xref: X:5 ! encyclopedia page
+O
+mkdir -p "${WORK}/xref"
+printf '[Term]\nid: X:1\nname: soil\nxref: Wikipedia:Soil ! encyclopedia page\n' > "${WORK}/xref/a.obo"
+run_tool --no-network --offline-map "${MAP}" "${WORK}/xref"; rc=$?
+if [ $rc -eq 0 ] && has "${WORK}/out" "ok=1 " && hasnt "${WORK}/out" "unknown-prefix"; then
+  ok "OBO xref: Wikipedia:Soil ! page is not paired"
+else bad "OBO xref comment was paired (exit ${rc})" "${WORK}/out"; fi
+# The ending rule. Text that is not the name but ENDS with it (`name [ID]`) or
+# BEGINS with it (`ID ! name`), at a word boundary, may be a name inside a
+# sentence or a name with a note: not read, said in the header, never OK.
+unclear() { # fixture, reader, paired, header count, then the file on stdin
+  local file="$1" reader="$2" pairs="$3" count="$4"
+  reader_case "$file" "$reader" 3 "$pairs" 0 "EMPTY SCAN" "start of the name not certain" \
+    "start unclear  : $count pair" "!MISMATCH" "!ok=1"
+}
+unclear 'a.yaml' yaml 1 1 <<'Y'
+description: Samples of soil [X:1]
+Y
+unclear 'b.yaml' yaml 1 1 <<'Y'
+description: The sample was taken from soil [X:1].
+Y
+unclear 'c.yaml' yaml 1 1 <<'Y'
+description: Samples are listed, for example soil [X:1].
+Y
+unclear 'd.yaml' yaml 1 1 <<'Y'
+value: 5 g soil [X:1]
+Y
+unclear 'e.yaml' yaml 1 1 <<'Y'
+- Samples of soil [X:1]
+Y
+unclear 'a.md' script 1 1 <<'M'
+Samples from the rhizosphere [X:3].
+M
+unclear 'b.md' script 1 1 <<'M'
+For more on biomes, see the ENVO biome [X:2].
+M
+unclear 'c.md' script 1 1 <<'M'
+Medium - soil [X:1]
+M
+unclear 'd.md' script 1 1 <<'M'
+## About the soil [X:1]
+M
+unclear 'a.txt' txt 1 1 <<'T'
+X:5 ! mitochondrion, the organelle
+T
+unclear 'b.txt' txt 1 1 <<'T'
+X:6 ! cell (the unit)
+T
+unclear 'c.txt' txt 1 1 <<'T'
+X:6 ! cell - see notes
+T
+unclear 'a.obo' obo 1 1 <<'O'
+consider: X:7 ! garden, if cultivated
+O
+unclear 'b.obo' obo 1 1 <<'O'
+is_a: X:2 ! biome ! checked 2024
+O
+unclear 'c.obo' obo 1 1 <<'O'
+[Term]
+id: X:6 ! cell (the unit)
+O
+unclear 'f.yaml' yaml 1 1 <<'Y'
+- is_a: "X:6 ! cell (the unit)"
+Y
+# Not the ending rule: another word, a different name, or a pair a reader is sure of.
+reader_case other-word.txt txt 1 1 0 "mismatch=1" "written='cellular wall'" "!start of the name not certain" <<'T'
+X:6 ! cellular wall
+T
+reader_case other-name.txt txt 1 1 0 "mismatch=1" "written='kettle, the organelle'" "!start of the name not certain" <<'T'
+X:5 ! kettle, the organelle
+T
+reader_case other-end.yaml yaml 1 1 0 "mismatch=1" "written='Samples of soil'" "!start of the name not certain" <<'Y'
+description: Samples of soil [X:2]
+Y
+reader_case whole-value.yaml yaml 1 1 0 "mismatch=1" "written='garden'" "!start of the name not certain" <<'Y'
+- value: "garden [X:1]"
+Y
+reader_case glued.md script 1 1 0 "mismatch=1" "written='Samples of the wetsoil'" "!start of the name not certain" <<'M'
+Samples of the wetsoil [X:1]
+M
+reader_case before-name.txt txt 1 1 0 "mismatch=1" "written='the cell'" "!start of the name not certain" <<'T'
+X:6 ! the cell
+T
+reader_case name-field.obo obo 1 1 0 "mismatch=1" "written='cell wall'" "!start of the name not certain" <<'O'
+[Term]
+id: X:6
+name: cell wall
+O
+reader_case table.tsv tsv 1 1 0 "mismatch=1" "written='open soil'" "!start of the name not certain" <<'T'
+id	label
+X:1	open soil
+T
+# A wrong name that is the same string as a name the same file states as a name is
+# judged as a name.
+reader_case stated.obo obo 1 2 0 "mismatch=1" "written='cell wall'" "!start of the name not certain" <<'O'
+[Term]
+id: X:6
+name: cell wall
+is_a: X:6 ! cell wall
+O
+# Mixed: a good pair keeps its verdict, a bad one its, and the not-read one is only counted.
+mkdir -p "${WORK}/unclear"
+printf 'X:1 ! soil\nX:6 ! cell (the unit)\nX:2 ! kettle\nX:5 ! mitochondrion, the organelle\n' > "${WORK}/unclear/m.txt"
+run_tool --no-network --offline-map "${MAP}" --json "${WORK}/unclear.json" "${WORK}/unclear"; rc=$?
+if [ $rc -eq 1 ] && has "${WORK}/out" "ok=1 " && has "${WORK}/out" "mismatch=1" && has "${WORK}/out" "pairs=2" \
+   && has "${WORK}/out" "start unclear  : 2 pairs set aside -- start of the name not certain" \
+   && has "${WORK}/out" "m.txt:2  X:6  written 'cell (the unit)', the term is 'cell'" \
+   && python3 - "${WORK}/unclear.json" <<'PY'
+import json, sys
+j = json.load(open(sys.argv[1]))
+rows = {(r["curie"], r["written"]) for r in j["rows"]}
+listed = sorted((p["curie"], p["written"], p["ontology"]) for p in j["start_not_certain_pairs"])
+sys.exit(not (j["counts"]["start_not_certain"] == 2 and j["counts"]["ok"] == 1 and j["counts"]["mismatch"] == 1
+              and listed == [("X:5", "mitochondrion, the organelle", "mitochondrion"),
+                             ("X:6", "cell (the unit)", "cell")]
+              and ("X:5", "mitochondrion, the organelle") not in rows))
+PY
+then ok "start of the name not certain: counted in the header and listed in the JSON, never OK, a real mismatch still exit 1"
+else bad "start of the name not certain: header, JSON or exit code" "${WORK}/out"; fi
+printf 'X:1 ! soil\nX:6 ! cell (the unit)\n' > "${WORK}/unclear/m.txt"
+run_tool --no-network --offline-map "${MAP}" "${WORK}/unclear"; rc=$?
+if [ $rc -eq 0 ] && has "${WORK}/out" "ok=1 " && has "${WORK}/out" "pairs=1" && has "${WORK}/out" "start of the name not certain"; then
+  ok "start of the name not certain: not counted as a pair, and said, beside a clean one"
+else bad "start of the name not certain beside a good pair" "${WORK}/out"; fi
+# A pair another reader made is judged as written, even when the same text also
+# stands after `ID !`: the ending rule is for the new shapes only.
+reader_case twice.txt txt 1 2 0 "mismatch=1" "written='mitochondrion, the organelle'" "!start of the name not certain" <<'T'
+X:5 ! mitochondrion, the organelle
+ontologyClass("X:5", "mitochondrion, the organelle")
+T
+# Review of round 3: wrong names must not go quiet.
+# A key may hold a `#` inside a word; the line after it is a start.
+reader_case hash-key.yaml yaml 1 1 0 "mismatch=1" "written='dessert'" <<'Y'
+C# note: x
+broad: dessert [X:2]
+Y
+# After a whole-line comment, a setext underline or a rule a Markdown line begins.
+reader_case after-comment.md script 1 1 0 "mismatch=1" "written='dessert'" <<'M'
+<!-- note -->
+dessert [X:2]
+M
+reader_case after-setext.md script 1 1 0 "mismatch=1" "written='dessert'" <<'M'
+title
+=====
+dessert [X:2]
+M
+reader_case after-dashes.md script 1 1 0 "mismatch=1" "written='dessert'" <<'M'
+title
+-----
+dessert [X:2]
+M
+reader_case after-rule.md script 1 1 0 "mismatch=1" "written='dessert'" <<'M'
+text
+***
+dessert [X:2]
+M
+reader_case after-underscores.md script 1 1 0 "mismatch=1" "written='dessert'" <<'M'
+text
+___
+dessert [X:2]
+M
+# A line that follows a finished `[ID]` begins again: a list read in full, in every
+# kind of carried text. A hard-wrapped name is still one name.
+reader_case list-literal.yaml yaml 1 2 0 "ok=1 " "mismatch=1" "written='dessert'" <<'Y'
+- note: |
+    soil [X:1]
+    dessert [X:2]
+Y
+# `|` between two terms, at the end of a line: the separator MIxS uses.
+reader_case list-bar.yaml yaml 1 2 0 "ok=1 " "mismatch=1" "written='dessert'" <<'Y'
+- note: |
+    soil [X:1]|
+    dessert [X:2]
+Y
+reader_case list-folded.yaml yaml 1 2 0 "ok=1 " "mismatch=1" "written='dessert'" <<'Y'
+- note: >
+  soil [X:1];
+  dessert [X:2].
+Y
+reader_case list-plain.yaml yaml 1 2 0 "ok=1 " "mismatch=1" "written='dessert'" <<'Y'
+- note: soil [X:1]
+    dessert [X:2]
+Y
+reader_case list-quoted.yaml yaml 1 1 1 "mismatch=1" "written='dessert'" <<'Y'
+- note: "soil [X:1]
+  dessert [X:2]
+  "
+Y
+reader_case list-paragraph.md script 1 2 0 "ok=1 " "mismatch=1" "written='dessert'" <<'M'
+soil [X:1]
+dessert [X:2]
+M
+reader_case list-item.md script 1 2 0 "ok=1 " "mismatch=1" "written='dessert'" <<'M'
+- soil [X:1]
+  dessert [X:2]
+M
+reader_case wrapped-name.yaml yaml 3 0 1 "EMPTY SCAN" <<'Y'
+- note: |
+    open temperate
+    forest biome [X:4].
+Y
+# A hyphen or underscore joined straight to the name is part of one word.
+reader_case hyphen.md script 1 1 0 "mismatch=1" "written='non-soil'" "!start of the name not certain" <<'M'
+non-soil [X:1]
+M
+reader_case hyphen-after.txt txt 1 1 0 "mismatch=1" "written='cell-wall'" "!start of the name not certain" <<'T'
+X:6 ! cell-wall
+T
+reader_case underscore-after.txt txt 1 1 0 "mismatch=1" "written='cell_wall'" "!start of the name not certain" <<'T'
+X:6 ! cell_wall
+T
+reader_case underscore-before.md script 1 1 0 "mismatch=1" "written='non_soil'" "!start of the name not certain" <<'M'
+non_soil [X:1]
+M
+# A synonym counts as the name too.
+printf 'X:9\tsoil\tground|earth\n' >> "$MAP"
+unclear 'syn.md' script 1 1 <<'M'
+All about the earth [X:9]
+M
+# A broken .tsv: a quote inside a cell is text, one line is one row, and a row
+# that cannot be read is counted and does not end the reading.
+reader_case quote-text.tsv tsv 1 2 0 "ok=1 " "mismatch=1" "written='soil'" "!tsv rows" <<'T'
+id	label	note
+X:1	soil	"ground" soil
+X:2	soil	fine
+T
+reader_case quote-first.tsv tsv 1 2 0 "ok=1 " "mismatch=1" "written='soil'" <<'T'
+note	id	label
+"ground" soil	X:1	soil
+"ground" soil	X:2	soil
+T
+reader_case quote-middle.tsv tsv 0 1 0 "ok=1 " <<'T'
+note	id	label
+ab"c	X:1	soil
+T
+reader_case quote-line-break.tsv tsv 1 2 0 "ok=1 " "mismatch=1" "written='soil'" <<'T'
+note	id	label
+"line one
+line two"	X:1	soil
+n	X:2	soil
+T
+reader_case quote-tab.tsv tsv 0 1 0 "ok=1 " <<'T'
+note	id	label
+"a	b"	X:1	soil
+T
+reader_case quote-open.tsv tsv 4 3 0 "unresolved=1" "ok=2 " "reason=row-not-read" "tsv rows       : 1 row NOT read" <<'T'
+id	label
+X:1	soil
+X:2	"soil
+X:3	rhizosphere
+T
+reader_case quote-open-wrong.tsv tsv 1 3 0 "mismatch=1" "unresolved=1" "tsv rows       : 1 row NOT read" "written='soil'" <<'T'
+id	label
+X:1	soil
+X:2	"soil
+X:3	soil
+T
+reader_case quote-open-bare.tsv tsv 0 1 0 "ok=1 " "tsv rows       : 1 row NOT read" "unresolved=0" <<'T'
+id	label	note
+X:1	soil	fine
+"gap
+T
+reader_case quote-open-last.tsv tsv 4 2 0 "unresolved=1" "ok=1 " "reason=row-not-read" <<'T'
+id	label
+X:1	soil
+X:2	"soil
+T
+printf 'id\tlabel\r\nX:1\t"soil" x\r\nX:2\tbiome\r\n' > "$WORK/quote-crlf-in"
+reader_case quote-crlf.tsv tsv 1 2 0 "mismatch=1" "ok=1 " "written='\"soil\" x'" < "$WORK/quote-crlf-in"
+reader_case quote-comment.tsv tsv 0 1 0 "ok=1 " "!tsv rows" <<'T'
+# a "comment
+id	label
+# it"s	odd
+X:1	soil
+T
+mkdir -p "${WORK}/tsvjson"
+printf 'id\tlabel\nX:1\tsoil\nX:2\t"soil\n' > "${WORK}/tsvjson/a.tsv"
+run_tool --no-network --offline-map "${MAP}" --json "${WORK}/tsvjson.json" "${WORK}/tsvjson"; rc=$?
+if [ $rc -eq 4 ] && has "${WORK}/out" "CANNOT-DETERMINE" && python3 - "${WORK}/tsvjson.json" <<'PY'
+import json, sys
+j = json.load(open(sys.argv[1]))
+sys.exit(not (j["tsv_rows_not_read"] == [{"file": "a.tsv", "line": 3}] and j["counts"]["unresolved"] == 1))
+PY
+then ok "broken .tsv: the row not read is in the JSON and the verdict is CANNOT-DETERMINE (exit 4), not OK"
+else bad "broken .tsv: JSON list or verdict" "${WORK}/out"; fi
+run_tool --no-network --tolerate-unresolved --offline-map "${MAP}" "${WORK}/tsvjson"; rc=$?
+if [ $rc -eq 4 ]; then ok "broken .tsv: --tolerate-unresolved does not forgive a row that was not read"
+else bad "broken .tsv under --tolerate-unresolved (exit ${rc})" "${WORK}/out"; fi
+printf '\357\273\277id\tlabel\nX:1\tsoil\n' > "$WORK/bom-in.tsv"
+reader_case bom.tsv tsv 0 1 0 "ok=1 " < "$WORK/bom-in.tsv"
+printf '\357\273\277[Term]\nid: X:1\nname: soil\n' > "$WORK/bom-in.obo"
+reader_case bom.obo obo 0 1 0 "ok=1 " < "$WORK/bom-in.obo"
+printf '\357\273\277Broad scale: soil [X:1]\n' > "$WORK/bom-in.yaml"
+reader_case bom.yaml yaml 0 1 0 "ok=1 " < "$WORK/bom-in.yaml"
+MAP="$original_map"
+
+# Independent release cases. Check the actual label as well as the exit, even
+# when the other column or a comment would coincidentally have passed.
+mkdir -p "$WORK/release"
+if python3 - "$TOOL" "$WORK/release" > "$WORK/results" <<'RELEASE'
+import json, os
+from pathlib import Path
+import subprocess
+import sys
+
+# Each tuple gives the source, the exact readings (including repeats), then
+# how many occurrences must remain unchecked. A bare digit means the map label,
+# (digit, text) a different written value, and '?n' an unreadable row for id n.
+names = {"1": "moss", "2": "frost", "3": "blue veil", "4": "雲霞",
+         "5": "dew [soft]", "6": "dew! glow", "7": "frost moss", "8": "reed"}
+cases = {
+    "inline-delimiter.md": ("\x60option; Q:1 ! moss\x60", [], 1),
+    "fake-header.tsv": ("Q:1\tid\tlabel\ntray\tQ:2\tfrost", [], 2),
+    "prose.obo": ("is_a: Q:1 ! this is an editorial comment", [], 1),
+    "relation-only.obo": ("[Typedef]\nid: has_rim\nname: has rim\nrelationship: has_rim Q:1 ! has rim", [], 1),
+    "relation-case.obo": ("[Typedef]\nid: has_rim\nname: has rim\nrelationship: has_rim Q:1 ! Has rim moss", ["1"], 0),
+    "single-relation.obo": ("relationship: Q:1 ! moss", [], 1),
+    "list-bang.md": ("- Q:1 ! moss", ["1"], 0),
+    "unsafe-name.tsv": ('note\tname\tid\n"a\t""b"""\tmoss\tQ:1\n\t\tQ:2', [], 2),
+    "quote-resync.tsv": ('id\tlabel\nQ:1\t"moss\nQ:2\t"frost"', ["?1","2"], 0),
+    "escaped-modifier.obo": (r'is_a: Q:1 {a=x\{y\}, b=c\,d} ! moss', ["1"], 0),
+    "empty-modifier.obo": ('is_a: Q:1 {a= } ! moss', ["?1"], 0),
+    "two-broken-names.obo": ('[Term]\nid: Q:1\nname: moss {a="x"\nname: frost {b="y"', ["?1"], 0),
+    "broken-qualifier.obo": ('is_a: Q:1 {note="open" ! moss', ["?1"], 0),
+    "two-bangs.md": ("Q:1 ! moss [Q:2]", [], 2),
+    "value.yaml": ("item: moss [Q:1]", ["1"], 0),
+    "valid-bang.yaml": ("is_a: Q:1 ! moss", ["1"], 0),
+    "name-only.tsv": ("id\tname\nQ:1\tmoss", [], 1),
+    "qualified.yaml": ("item: Q:1 ! moss {note='q'}", ["1"], 0),
+    "order.tsv": ("OBJECT_label\tSubject_ID\tobject_ID\tSUBJECT_label\nfrost\tQ:1\tQ:2\tmoss", ["1","2"], 0),
+    "comments.tsv": ('# format: test\n# Q:2\t"\nid\tlabel\nQ:1\tmoss', ["1"], 1),
+    "duplicate.tsv": ("id\tlabel\tLABEL\nQ:1\tmoss\tfrost", ["?1"], 0),
+    "missing-role.tsv": ("subject_id\tobject_label\tobject_id\nQ:1\tfrost\tQ:2", ["2"], 1),
+    "tab.tsv": ('note\tid\tlabel\n"a\tb"\tQ:1\tmoss', ["1"], 0),
+    "newline.tsv": ('id\tlabel\nQ:3\t"blue\nveil"', [("3","blue\nveil")], 0),
+    "short.tsv": ("id\tnote\tlabel\nQ:1\tmoss\nQ:2\tx\tfrost", ["?1","2"], 0),
+    "long.tsv": ("id\tlabel\nQ:1\tmoss\tfrost", ["?1"], 0),
+    "leading.tsv": ("note\tid\tlabel\n\tQ:1\tmoss", ["1"], 0),
+    "crlf.tsv": ("id\tlabel\r\nQ:1\tmoss\r\n", ["1"], 0),
+    "cr.tsv": ("id\tlabel\rQ:1\tmoss\r", ["1"], 0),
+    "bom.tsv": ("\ufeffid\tlabel\nQ:1\tmoss", ["1"], 0),
+    "packed.tsv": ("id\tlabel\nQ:1|Q:2\tmoss", ["?1","?2"], 0),
+    "restart.tsv": ("id\tlabel\tnote\nQ:1\tmoss\tx\nid\tnote\tlabel\nQ:2\tfrost\tmoss",
+                    ["1",("2","moss")], 0),
+    "bare.tsv": ("Q:1\tmoss\nQ:2\tfrost", [], 2),
+    "sample.tsv": ("id\tname\tsample_id\nQ:1\tmoss\ttray-1", [], 1),
+    "file.tsv": ("name\tid\nbatch.txt\tQ:1", [], 1),
+    "role.tsv": ("id\tname\trole\nQ:2\tshift leader\teditor", [], 1),
+    "both.tsv": ("id\tlabel\tname\nQ:1\tfrost\tmoss", [("1","frost")], 0),
+    "csv.tsv": ("id,label\nQ:1,moss", [], 1),
+    "broken.tsv": ('id\tlabel\nQ:1\t"moss', ["?1"], 0),
+    "replacement.tsv": ('id\tlabel\nQ:1\tQ:2', ["?1"], 1),
+    "empty-label.tsv": ("id\tlabel\nQ:1\t", [], 1),
+    "metadata.obo": ('[Term]\nid: Q:1\nname: moss\nsynonym: "Q:2" EXACT []\nxref: Q:3 ! moss\ndef: "d" [Q:4]', ["1"], 3),
+    "qualifier.obo": ('is_a: Q:1 {source="x ! y"} ! moss {note="ok"}', ["1"], 0),
+    "escaped.obo": ('[Term]\nid: Q:6\nname: dew\\! glow', ["6"], 0),
+    "reverse.obo": ("[Term]\nname: moss\nid: Q:1\n[Term]\nid: Q:2\nname: frost", ["1","2"], 0),
+    "retired.obo": ("[Term]\nid: Q:1\nname: moss\nis_obsolete: true\nreplaced_by: Q:2 ! frost", ["1","2"], 0),
+    "import.obo": ("format-version: 1.4\nimport: Q:1 ! moss", [], 1),
+    "remark.obo": ("remark: Q:1 ! verify before release", [], 1),
+    "alias.obo": ("[Term]\nid: Q:1\nname: moss\nalt_id: Q:2 ! frost", ["1"], 1),
+    "review.obo": ("is_a: Q:1 ! TODO: verify branch", [], 1),
+    "continued.obo": ("[Term]\nid: Q:1\nname: moss\\\n frost\n[Term]\nid: Q:2\nname: frost", ["2"], 1),
+    "two.md": ("moss [Q:1]; frost [Q:2]", ["1","2"], 0),
+    "nested.md": ("dew [soft] [Q:5]", ["5"], 0),
+    "citation.md": ("moss [PMID:1]", [], 1),
+    "citation.yaml": ("note: moss [PMID:1]", [], 1),
+    "link.md": ("[about](#more) moss [Q:1]", [], 1),
+    "series.md": ("moss [Q:1], frost [Q:2] and reed [Q:8]", ["1"], 2),
+    "wrapped.md": ("frost\nmoss [Q:7]", [], 1),
+    "unit.md": ("moss [mg] [Q:1]", [], 1),
+    "number.md": ("moss [12] [Q:1]", [], 1),
+    "unicode.yaml": ("item: 雲霞 [Q:4]", ["4"], 0),
+    "long.md": ("moss [Q:1]" + " " * 100000, ["1"], 0),
+    "cell-braces.md": ("| Q:1 ! moss {note=x | Q:2 ! jar | other} |", [("2", "jar")], 1),
+    "table.md": ("| moss [Q:1] | frost [Q:2] |", ["1","2"], 0),
+    "fence.md": ("~~~text\nmoss [Q:1]\n~~~", [], 1),
+    "code.md": ("    moss [Q:1]", [], 1),
+    "nested-list.md": ("- plants\n    - moss [Q:1]\n\t- frost [Q:2]", ["1","2"], 0),
+    "first-word.obo": ("is_a: GO:9 ! I band\nis_a: GO:8 ! I-cell disease\nis_a: GO:7 ! Note class",
+                       ["GO:9","GO:8","GO:7"], 0),
+    "lower-note.obo": ("is_a: Q:1 ! todo: verify branch", [], 1),
+    "label-value.tsv": ("id\tlabel\tnote\nQ:1\tmoss\tx\n\tlabel\t\nQ:2\tmoss\ty", ["1",("2","moss")], 0),
+    "second-table.tsv": ("id\tlabel\nQ:1\tmoss\nid\tcolour\nQ:2\tblue", ["1","?2"], 0),
+    "id-value.tsv": ("note\tid\tlabel\nx\tQ:1\tmoss\nrow7\tid\nx\tQ:2\tmoss", ["1","?2"], 0),
+    "filled-padding.tsv": ("id\tlabel\t\nQ:1\ttray\tmoss\nQ:2\tfrost\ttray", [("1","tray"),"2"], 0),
+    "blank-shift.tsv": ("id\tlabel\t\nQ:1\t\ttray\nQ:2\tfrost", ["?1","2"], 0),
+    "wide-header.tsv": ("id\tlabel\t\nQ:1\tmoss\nQ:2\tmoss\t", ["1",("2","moss")], 0),
+    "wide-rows.tsv": ("id\tlabel\nQ:1\tmoss\t\nQ:2\tfrost\t\t", ["1","2"], 0),
+    "typedef.obo": ("[Typedef]\nid: part_of\ninverse_of: Q:1 ! frost\nrange: Q:2 ! frost", [("1","frost"),"2"], 0),
+    "braces.obo": ("[Term]\nid: GO:6\nname: {[(a)b]c}d\nis_a: GO:6 ! {[(a)b]c}d\nis_a: Q:1 ! {[(a)b]c}d {s=\"x\"}",
+                   ["GO:6","GO:6",("1","{[(a)b]c}d")], 0),
+    "iri-key.obo": ('is_a: Q:1 {http://example.org/IAO_1="x"} ! frost\nis_a: Q:2 ! frost {http://example.org/a#b="x"}',
+                    [("1","frost"),"2"], 1),
+    "lost-line.obo": ('is_a: Q:1 {a="x"} {b="y"} ! moss\nis_a: Q:2 ! frost', ["?1","2"], 0),
+    "lost-name.obo": ('[Term]\nid: Q:1\nname: moss {a="x"\n[Term]\nid: Q:2\nname: frost', ["?1","2"], 0),
+    "aside.yaml": ("item: Q:1 ! moss {see notes}", ["1"], 0),
+    "keyed.md": ("Phenotype: Q:1 ! moss\n- Cold things - Q:2 ! frost\n\n> Q:3 ! blue veil", ["1","2","3"], 0),
+    "keyed.txt": ("phenotype: Q:1 ! frost", [("1","frost")], 0),
+    "important.txt": ("Q:1 !important do this\nQ:2 !! deprecated", [], 2),
+    "tight-bang.obo": ("is_a: Q:1 !jar\n[Term]\nid: Q:2 !frost", [], 2),
+    "id-case.yaml": ("'Id': Q:1 ! jar", [], 1),
+    "deprecated.obo": ("is_a: Q:1 !! deprecated", [], 1),
+    "inline-code.md": ("\x60Q:1 ! moss\x60", [], 1),
+    "bang.txt": ("Q:1 ! moss, Q:2 ! frost", ["1","2"], 0),
+    "prose.txt": ("do not deploy Q:1 ! check this first", [], 1),
+    "path.txt": ("https://example.invalid/Q:1 ! moss", [], 1),
+    "other.txt": ("Q:1 ! Q:2", [], 2),
+    "modifier.txt": ('Q:1 ! moss {note="x;y"}', ["1"], 0),
+    "continued.yaml": ("item: Q:1 ! moss\n  frost", [], 1),
+    "conflict.md": ("moss [Q:1]\nfrost [Q:1]", ["1",("1","frost")], 0),
+    "opposite.md": ("dry moss [Q:1]\nQ:1 ! dry moss", [("1","dry moss"), ("1","dry moss")], 0),
+    "same.md": ("moss [Q:1]; Q:1 ! moss", ["1","1"], 0),
+    "collision.yaml": ("id: Q:1 ! moss\nlabel: frost", [], 1),
+    "known.yaml": ("id: HP:Test91\nlabel: moss", ["HP:Test91"], 0),
+    "known.txt": ('ontologyClass("HP:Test91", "moss")', ["HP:Test91"], 0),
+    "legacy.yaml": ("id: Q:1\nlabel: moss", ["1"], 0),
+    "legacy.txt": ('ontologyClass("Q:1", "moss")', ["1"], 0),
+    "legacy.md": ("[moss HP:Test91](#term)", ["HP:Test91"], 0),
+    "legacy-wrong.yaml": ("id: Q:1\nlabel: frost", [("1","frost")], 0),
+}
+mapping = {"Q:" + n: v for n, v in names.items()}
+mapping.update({"PMID:1": "moss", "HP:Test91": "moss", "GO:9": "I band", "GO:8": "I-cell disease",
+                "GO:7": "Note class", "GO:6": "{[(a)b]c}d"})
+
+
+def expected(readings):
+    rows = set()
+    for item in readings:
+        if isinstance(item, tuple):
+            n, value = item
+            ident = "Q:" + n
+            status = "OK" if " ".join(value.split()) == mapping[ident] else "MISMATCH"
+        elif item.startswith("?"):
+            ident, value, status = "Q:" + item[1:], "", "UNRESOLVED"
+        else:
+            ident = item if ":" in item else "Q:" + item
+            value, status = mapping[ident], "OK"
+        rows.add((ident, value, status))
+    verdicts = {r[2] for r in rows}
+    return (1 if "MISMATCH" in verdicts else 4 if "UNRESOLVED" in verdicts else 0 if rows else 3), sorted(rows)
+
+
+tool, directory = sys.argv[1:3]
+root = Path(directory)
+terms = root / "terms.tsv"
+terms.write_text("".join(f"{k}\t{v}\n" for k, v in mapping.items()), encoding="utf8")
+report = root / "result.json"
+for file, (source, readings, skipped) in cases.items():
+    path = root / file
+    path.write_text(source, encoding="utf8")
+    code, rows = expected(readings)
+    result = subprocess.run(["bash", tool, "--no-network", "--offline-map", str(terms),
+                             "--json", str(report), str(path)], stdout=subprocess.PIPE, timeout=120)
+    data = json.loads(report.read_text(encoding="utf8"))
+    report.unlink()
+    actual = sorted((r["curie"], "" if r["note"] in ("row-not-read", "value-not-read") else r["written"], r["verdict"])
+                    for r in data.get("rows", []))
+    ext = path.suffix[1:]
+    counts = data[("script" if ext == "md" else ext) + "_ids"]
+    want = dict(paired=len(readings), unchecked=skipped, occurrences=len(readings) + skipped)
+    unread = any(r[2] == "UNRESOLVED" for r in rows)
+    verdict = {0: "OK", 1: "MISMATCH", 3: "EMPTY-SCAN", 4: "CANNOT-DETERMINE"}[code]
+    printed = verdict + (" (UNKNOWABLE)" if code == 3 else "")
+    if (result.returncode != code or data.get("exit") != code or data["verdict"] != verdict
+            or data["counts"].get("pairs") != len(rows) or data.get("rows") is None
+            or f"VERDICT {printed} — exit {code}" not in result.stdout.decode()
+            or (file == "opposite.md" and
+                (data["rows"][0]["line"] != 2 or [r["line"] for r in data["start_not_certain_pairs"]] != [1]))
+            or rows != actual or counts != want
+            or bool(data["tsv_rows_not_read"]) != (unread and ext == "tsv")):
+        print("FAIL", file, result.returncode, actual, counts)
+    else:
+        print("PASS", file)
+
+# TSV name columns. The expected readings, abstentions and diagnostics below
+# are fixed by the fixture, independent of the reader's voting implementation.
+import time
+
+terms.write_text("N:1\tmoss\tvelvet|mist\nN:2\tfrost\trime|mist\nN:3\tblue veil\tmist\nN:4\treed\n"
+                 "N:5\tobsolete haze\tfog\tobsolete\nN:6\tfern\nN:7\tbud\tbud; pale\n"
+                 "N:8\train\nN:9\tdew\nN:10\t__ERROR__\nN:11\t__NOTFOUND__\n",
+                 encoding="utf8")
+header = "id\tname\n"
+three = "N:1\tmoss\nN:2\tfrost\nN:3\tblue veil\n"
+right = [("N:1", "moss", "OK"), ("N:2", "frost", "OK"), ("N:3", "blue veil", "OK")]
+wrong = ("N:4", "moss", "MISMATCH")
+
+
+def nodes(case, source, rows, unchecked=0, skipped=(), unread=(), paired=None, checker=tool):
+    path = root / (case + ".tsv")
+    path.write_bytes(source.encode())
+    start = time.monotonic()
+    result = subprocess.run(["bash", checker, "--no-network", "--offline-map", str(terms),
+                             "--json", str(report), str(path)], capture_output=True, text=True, timeout=30)
+    elapsed = time.monotonic() - start
+    data = json.loads(report.read_text(encoding="utf8"))
+    report.unlink()
+    actual = sorted((r["curie"], r["written"], r["verdict"]) for r in data.get("rows", []))
+    verdicts = {v for _, _, v in rows}
+    code = 1 if "MISMATCH" in verdicts else 4 if "UNRESOLVED" in verdicts else 0 if rows else 3
+    if paired is None:
+        paired = len(rows)
+    counts = dict(occurrences=paired + unchecked, paired=paired, unchecked=unchecked)
+    held = [dict(file=path.name, line=line, column=column, rows=n, fit=fit, resolved=resolved)
+            for line, column, n, fit, resolved in skipped]
+    broken = [dict(file=path.name, line=n) for n in unread]
+    ok = (result.returncode == code and actual == sorted(rows) and data["tsv_ids"] == counts
+          and data["tsv_rows_not_read"] == broken and data.get("tsv_name_columns_not_proven", []) == held)
+    if skipped:
+        tables = {t["line"]: t["rows"] for t in held}
+        n, m = len(tables), sum(tables.values())
+        summary = f"{n} table{'s' if n != 1 else ''}, {m} row{'s' if m != 1 else ''} NOT checked"
+        ok &= summary in result.stdout and "shifted columns" in result.stdout
+        for t in held:
+            ok &= ("%(file)s:%(line)d  %(column)s column not proven: %(fit)d of %(resolved)d fit" % t
+                   in result.stdout)
+    else:
+        ok &= "column not proven" not in result.stdout
+    print("PASS" if ok else "FAIL", path.name, "exit", result.returncode, data["tsv_ids"],
+          "" if ok else (actual[:10], data.get("tsv_name_columns_not_proven")))
+    return elapsed, result.stderr.splitlines()
+
+
+nodes("three-only", header + three, right)
+nodes("literal-separator", header + three + "N:7\tbud; pale", right + [("N:7", "bud; pale", "SYNONYM")])
+nodes("packed-names", header + three + "N:4\treed|rush\nN:6\tfern;bud",
+      right + [("N:4", "N:4 reed|rush", "UNRESOLVED"), ("N:6", "N:6 fern;bud", "UNRESOLVED")],
+      unread=[5, 6])
+nodes("packed-columns", "id\tname\tobject_id\tobject_name\n" +
+      "".join(row + "\t" + row + "\n" for row in three.splitlines()) +
+      "N:1|N:2\tmoss\tN:3|N:4\treed", right +
+      [(f"N:{i}", "N:1|N:2 moss N:3|N:4 reed", "UNRESOLVED") for i in range(1, 5)],
+      unread=[5], paired=10)
+nodes("bom-restart", header + three + '\ufeff"ID"\t"Name"\nN:4\tjar', right, 1,
+      [(5, "name", 1, 0, 1)])
+nodes("typed-case", "ID\tNAME\tNAMES:string[]\n" +
+      "".join(row + "\tx|y\n" for row in (three + "N:4\tmoss").splitlines()), right + [wrong])
+nodes("shared-wrong", header + three + "N:1\tjar\nN:2\tjar\nN:3\tjar\n",
+      right + [(c, "jar", "MISMATCH") for c, _, _ in right])
+nodes("shared-right", header + "N:1\tmist\nN:2\tmist\nN:3\tmist\nN:4\tjar\n",
+      [], 4, [(1, "name", 4, 1, 2)])
+nodes("shared-failure", header + three + "N:1\tjar\nN:2\tbox\nN:10\tbox\n",
+      right + [("N:1", "jar", "MISMATCH"), ("N:2", "box", "MISMATCH"), ("N:10", "box", "UNRESOLVED")])
+nodes("kg-nodes", "id\tcategory\tname\nN:1\tcloud\tmoss\nN:2\tcloud\tfrost\n"
+      "N:3\tcloud\tblue veil\nN:4\treed\tmoss\n", right + [wrong])
+nodes("case-fold", header + "N:1\tMOSS\nN:2\tFroST\nN:3\tBlue-Veil\n",
+      [("N:1", "MOSS", "OK"), ("N:2", "FroST", "OK"), ("N:3", "Blue-Veil", "OK")])
+nodes("half-synonyms", header + "N:1\tvelvet\nN:2\trime\nN:3\tblue veil\nN:4\tmoss\n",
+      [("N:1", "velvet", "SYNONYM"), ("N:2", "rime", "SYNONYM"), right[2], wrong])
+nodes("retired", header + "N:5\thaze\nN:5\tfog\nN:5\treed\n" + "N:1\tmoss\nN:2\tfrost\n",
+      right[:2] + [("N:5", "haze", "OBSOLETE"), ("N:5", "fog", "OBSOLETE"),
+                   ("N:5", "reed", "MISMATCH")])
+nodes("repeat-fifty", header + "N:1\tmoss\n" * 50 + "N:2\tfrost\nN:3\ttray\n",
+      [], 52, [(1, "name", 52, 2, 3)])
+nodes("repeat-wrong", header + "N:1\tfrost\n" * 50 + three, right + [("N:1", "frost", "MISMATCH")],
+      paired=53)
+nodes("tie", header + three + "N:4\tbatch\nN:6\ttray\nN:7\tjar\n", [], 6, [(1, "name", 6, 3, 6)])
+nodes("roles-files-samples", "\ufeff# nodes\n# batch\nid\tcategory\tname\tdescription\n"
+      "N:1\ta\tmoss\tmist\nN:2\tb\tfrost\train\n" +
+      "".join(f"N:{i}\ttray\t{v}\tbox\n" for i, v in enumerate(
+          ["lead", "file.tsv", "jar", "batch", "tray", "sample", "helper"], 3)),
+      [], 9, [(3, "name", 9, 2, 9)])
+nodes("one-accident", header + "N:1\tmoss\nN:2\tclerk\nN:3\ta.tsv\n", [], 3, [(1, "name", 3, 1, 3)])
+nodes("shift-one", header + "N:1\tfrost\nN:2\tblue veil\nN:3\treed\nN:4\tmoss\n",
+      [], 4, [(1, "name", 4, 0, 4)])
+nodes("sorted-neighbours", header + "N:2\tblue veil\nN:3\tfrost\nN:4\tmoss\nN:1\treed\n",
+      [], 4, [(1, "name", 4, 0, 4)])
+nodes("two-skipped", header + "N:1\tmoss\nN:2\tfrost\n" + header + "N:3\tblue veil\nN:4\treed\n",
+      [], 4, [(1, "name", 2, 2, 2), (4, "name", 2, 2, 2)])
+nodes("two-tables", header + three + "N:4\tmoss\n# restart\nname\tid\nmoss\tN:1\nbox\tN:2\n",
+      right + [wrong], 2, [(7, "name", 2, 1, 2)])
+nodes("name-then-label", header + "N:1\tmoss\nlabel\tid\nmoss\tN:4\n",
+      [wrong], 1, [(1, "name", 1, 1, 1)])
+nodes("two-columns", "subject_id\tobject_name\tobject_id\tsubject_name\n"
+      "N:1\tmoss\tN:1\tmoss\nN:2\tjar\tN:2\tfrost\nN:3\tbox\tN:3\tblue veil\nN:4\ta.tsv\tN:4\tmoss\n",
+      right + [wrong], 4, [(1, "object_name", 4, 1, 4)])
+nodes("unknown-stable", header + three + "FAKE:1\tmist\nN:11\tfoam\n",
+      right + [("FAKE:1", "mist", "UNRESOLVED"), ("N:11", "foam", "UNRESOLVED")])
+nodes("unknown-rejected", header + "N:1\tmoss\nFAKE:1\tmist\n" * 3, [], 6, [(1, "name", 6, 1, 1)])
+unanswered = [(c, v, "UNRESOLVED") for c, v, _ in right]
+nodes("missing-can-pass", header + "N:1\tmoss\nN:2\tfrost\nN:10\tbox\n",
+      unanswered[:2] + [("N:10", "box", "UNRESOLVED")])
+nodes("missing-can-fail", header + three + "N:4\tmoss\nN:6\tjar\nN:10\tmist\n",
+      unanswered + [("N:4", "moss", "UNRESOLVED"), ("N:6", "jar", "UNRESOLVED"),
+                    ("N:10", "mist", "UNRESOLVED")])
+nodes("all-missing", header + "N:10\tbox\nFAKE:1\tmist\n" + "N:1\tmoss\nN:2\tfrost\n",
+      [("N:10", "box", "UNRESOLVED"), ("FAKE:1", "mist", "UNRESOLVED")] + unanswered[:2])
+# Names of our own things and terms that do not exist can never be answered: no doubt, no alarm.
+nodes("private-ids", header + "SAMPLE:1\tblood\nSAMPLE:2\tliver\nN:11\tskin\nFAKE:1\tmist\n",
+      [], 4, [(1, "name", 4, 0, 0)])
+# From real node tables: empty cells at the end left off, typed column names.
+nodes("short-rows", "id\tname\tcategory\ttaxon\n" + three + "N:4\tmoss\tcloud\nN:6\tfern\ta\tb\nN:7\n",
+      right + [wrong, ("N:6", "fern", "OK"), ("N:7", "N:7", "UNRESOLVED")], unread=[7])
+# A cell lost between the identifier and its name: the synonym slides into the name.
+nodes("lost-between", "id\tcategory\tlabel\tsynonym\nN:1\ta\tmoss\tvelvet\nN:2\twrong words\trime\n",
+      right[:1] + [("N:2", "N:2 wrong words rime", "UNRESOLVED")], unread=[3])
+nodes("lost-between-name", "id\tcategory\tname\tsynonym\n" + "".join(
+      f"N:{i}\ta\t{v}\tz\n" for i, v in ((1, "moss"), (2, "frost"), (3, "blue veil"))) + "N:1\twrong words\tvelvet\n",
+      right + [("N:1", "N:1 wrong words velvet", "UNRESOLVED")], unread=[5])
+nodes("many-samples", header + three + "".join(f"N:{i}\tdonor {k}\n" for i in (1, 2, 3) for k in range(5)),
+      [], 18, [(1, "name", 18, 3, 8)])  # three names plus five shared sample spellings
+nodes("samples-unanswered", header + three + "N:1\tdonor 1\nN:2\tdonor 2\nN:10\tbox\n",
+      unanswered + [("N:1", "donor 1", "UNRESOLVED"), ("N:2", "donor 2", "UNRESOLVED"), ("N:10", "box", "UNRESOLVED")])
+nodes("typed-header", "id\tname\tall_names:string[]\t:LABEL\n" +
+      "".join(l + "\ta\tb\n" for l in (three + "N:4\tmoss").split("\n")), right + [wrong])
+nodes("lost-first-cell", "note\tid\tlabel\textra\nx\tN:1\tmoss\ty\nN:2\tmoss\ty\n",
+      right[:1] + [("N:2", "N:2 moss y", "UNRESOLVED")], unread=[3])
+nodes("label-first", "id\tlabel\tname\nN:1\tjar\tmoss\nN:2\t\tfrost\nN:3\tblue veil\tblue veil\n",
+      [("N:1", "jar", "MISMATCH"), right[2]], 1)
+nodes("subject-label-first", "subject_id\tsubject_label\tid\tname\n"
+      "N:1\tfrost\tN:1\tmoss\nN:2\tfrost\tN:2\tfrost\nN:3\tblue veil\tN:3\tblue veil\n",
+      [("N:1", "frost", "MISMATCH")] + right[1:], 3)
+nodes("ignore-other-fields", "id\tcategory\tdescription\nN:1\tmoss\tmoss\nN:2\tfrost\tfrost\n"
+      "N:3\tblue veil\tblue veil\n", [], 3)
+nodes("quoted-nodes", '\ufeff# note\n"ID"\tcategory\t"Name"\t\n"N:1"\t"a\tb"\t"moss"\n'
+      'N:2\t"cloud ""x"""\tfrost\t\t\nN:3\train\t"blue\nveil"\nN:4\treed\tmoss\n'
+      'N:6\tshort\nN:7\tbud\tbud\textra\tover\nN:8\tmist\t\n',
+      right[:2] + [("N:3", "blue\nveil", "OK"), wrong, ("N:6", "N:6 short", "UNRESOLVED"),
+                   ("N:7", "N:7 bud bud extra over", "UNRESOLVED")], 1, unread=[8, 9])
+
+# Multiple scan roots may contain the same relative path.
+def several(case, files, code, okay, **options):
+    directory = root / case
+    directory.mkdir()
+    for name, text in files.items():
+        path = directory / name
+        path.parent.mkdir(exist_ok=True)
+        if text is None:
+            path.symlink_to(directory.resolve() / "absent")
+        else:
+            path.write_text(text, encoding="utf8")
+    roots = sorted(directory.iterdir())
+    for name in options.get("closed", ()):
+        (directory / name).chmod(0)
+    result = subprocess.run(["bash", tool, "--no-network", "--offline-map", str(terms), *options.get("flags", ()),
+                             "--json", str(report), *map(str, roots)], capture_output=True, text=True, timeout=30)
+    for name in options.get("closed", ()):
+        (directory / name).chmod(0o700)
+    data = json.loads(report.read_text(encoding="utf8"))
+    report.unlink()
+    passed = (result.returncode == data.get("exit") == code and data["counts"]["ok"] == okay
+              and f"VERDICT {data['verdict']} — exit {code}" in result.stdout
+              and len({r["file"] for r in data["rows"]}) == options.get("sites", 1)
+              and len(data.get("files_not_read", [])) == options.get("unread", 0))
+    print("PASS" if passed else "FAIL", case, result.returncode, data["counts"])
+
+
+several("same-path", {"one/n.tsv": header + three, "two/n.tsv": header + three}, 0, 6, sites=2)
+
+several("mixed-read", {"one/ok.tsv": header + three, "two/held.tsv": header + "N:1\tmoss",
+                       "three/missing.tsv": None}, 4, 3, unread=1)
+if os.geteuid():    # root opens every folder
+    several("closed-folder", {"one/ok.tsv": header + three, "two/held.tsv": header + "N:1\ttray"},
+            4, 3, unread=1, closed=["two"], flags=["--tolerate-unresolved"])
+# A separator in the name of a term nobody knows is still only a failed lookup.
+several("unknown-separator", {"one/ok.tsv": "id\tlabel\nN:1\tmoss\nN:404\treed; rush\n"},
+        0, 1, flags=["--tolerate-unresolved"])
+
+# Count actual cache misses, including offline calls. No timing hooks in the shipped CLI.
+probe = root / "lookup-count.sh"
+marker = "def _resolve_uncached(curie):"
+probe.write_text(Path(tool).read_text(encoding="utf8").replace(
+    marker, marker + '\n    print(curie, file=sys.stderr)'), encoding="utf8")
+large = (three + "N:4\treed\n") * 24999 + three + "N:4\tmoss\n"
+expected_large = right + [("N:4", "reed", "OK"), wrong]
+baseline, calls = nodes("large-label", "id\tlabel\n" + large, expected_large, paired=100000, checker=probe)
+elapsed, other = nodes("large-name", header + large, expected_large, paired=100000, checker=probe)
+ok = sorted(calls) == sorted(other) == ["N:1", "N:2", "N:3", "N:4"] and elapsed <= 1.5 * baseline + 0.25
+print("PASS" if ok else "FAIL", "100000 rows, label/name seconds %.3f/%.3f lookups %d/%d" %
+      (baseline, elapsed, len(calls), len(other)))
+RELEASE
+then
+  while read -r result detail; do
+    if [ "$result" = PASS ]; then ok "release $detail"
+    else bad "release $detail"; fi
+  done < "$WORK/results"
+else bad "release cases did not finish" "$WORK/results"; fi
+
+# ── a file the checker did not read is never clean ─────────────────────
+# BEGIN-218
+echo ""
+echo "── FILES NOT READ, NAMED, AND NEVER CLEAN (offline map) ─────────────────"
+MAP218="${WORK}/map218.tsv"
+cat > "${MAP218}" <<'M'
+HP:0001250	Seizure	Seizures|Epileptic seizure
+NCIT:C51899	Radical Cystoprostatectomy	Cystoprostatectomy
+NCIT:C5189	Breast Extraskeletal Osteosarcoma	Breast Osteosarcoma
+MONDO:0007947	Marfan syndrome	MFS
+M
+
+# n218 <exit> <dir> <name> <needle>...   a needle starting with ! must be ABSENT;
+# json:<needle> and json:!<needle> are looked for in the --json report instead.
+# Extra tool arguments go in N218_FLAGS.
+n218() {
+  local want="$1" dir="$2" name="$3" miss="" n; shift 3
+  rm -f "${WORK}/n218.json"
+  run_tool --offline-map "${MAP218}" ${N218_FLAGS:-} --json "${WORK}/n218.json" "${WORK}/${dir}"; local rc=$?
+  [ $rc -eq "$want" ] || miss="exit ${rc}, wanted ${want}"
+  for n in "$@"; do
+    case "$n" in
+      'json:!'*) hasnt "${WORK}/n218.json" "${n#json:!}" || miss="${miss}; json has '${n#json:!}'" ;;
+      'json:'*)  has   "${WORK}/n218.json" "${n#json:}"  || miss="${miss}; json lacks '${n#json:}'" ;;
+      '!'*)      hasnt "${WORK}/out" "${n#!}" || miss="${miss}; has '${n#!}'" ;;
+      *)         has   "${WORK}/out" "$n"     || miss="${miss}; lacks '$n'" ;;
+    esac
+  done
+  if [ -z "$miss" ]; then ok "$name"; else bad "$name (${miss})" "${WORK}/out"; fi
+}
+
+# 1 — encodings. Bytes are written by Python so that no tool's idea of a
+# line ending or a byte order mark gets in the way.
+mkdir -p "${WORK}/e1_u16le" "${WORK}/e1_u16be" "${WORK}/e1_u32le" "${WORK}/e1_u32be" "${WORK}/e1_nul" \
+         "${WORK}/e1_bad16" "${WORK}/e1_bad32" "${WORK}/e1_nulutf8" "${WORK}/e1_latin1" "${WORK}/e1_latin1_noid" \
+         "${WORK}/e1_u8bom"
+python3 - "${WORK}" <<'PY'
+import codecs, sys
+w = sys.argv[1]
+bad = 'id: "NCIT:C5189"\nlabel: "Radical Cystoprostatectomy"\n'
+good = 'id: "HP:0001250"\nlabel: "Seizure"\n'
+def put(name, data):
+    with open(w + "/" + name, "wb") as fh:
+        fh.write(data)
+put("e1_u16le/t.yaml", codecs.BOM_UTF16_LE + bad.encode("utf-16-le"))
+put("e1_u16be/t.yaml", codecs.BOM_UTF16_BE + bad.encode("utf-16-be"))
+put("e1_u32le/t.yaml", codecs.BOM_UTF32_LE + bad.encode("utf-32-le"))
+put("e1_u32be/t.yaml", codecs.BOM_UTF32_BE + bad.encode("utf-32-be"))
+put("e1_u8bom/t.yaml", codecs.BOM_UTF8 + bad.encode())
+# UTF-16 with no mark: every other byte is NUL.
+put("e1_nul/ok.yaml", good.encode())
+put("e1_nul/t.yaml", bad.encode("utf-16-le"))
+# A mark that promises UTF-16 or UTF-32 and then does not deliver.
+put("e1_bad16/ok.yaml", good.encode())
+put("e1_bad16/t.yaml", codecs.BOM_UTF16_LE + bad.encode("utf-16-le") + b"x")
+put("e1_bad32/ok.yaml", good.encode())
+put("e1_bad32/t.yaml", codecs.BOM_UTF32_LE + b"\x00\x00\x11\x00")
+# A UTF-8 file with one NUL byte in it.
+put("e1_nulutf8/t.yaml", bad.encode() + b"\x00")
+# Latin-1: not valid UTF-8, an identifier in it, and a control that has none.
+put("e1_latin1/t.yaml", ("# caf\xe9\n" + good).encode("latin-1"))
+put("e1_latin1/ok.yaml", ("# caf\u00e9\n" + good).encode())
+put("e1_latin1_noid/t.txt", "caf\xe9 au lait\n".encode("latin-1"))
+put("e1_latin1_noid/ok.yaml", good.encode())
+PY
+for e in u16le u16be u32le u32be u8bom; do
+  n218 1 "e1_${e}" "encodings: a UTF-16/32 or UTF-8 file with a byte order mark is decoded and read (${e}) -> MISMATCH" \
+    "mismatch=1" "files read     : 1" "written='Radical Cystoprostatectomy'" "!files NOT read"
+done
+n218 4 e1_nul "encodings: a file with a NUL byte and no mark is NOT read -> exit 4, never OK" \
+  "files NOT read : 1" "t.yaml" "VERDICT CANNOT-DETERMINE" "!VERDICT OK" "json:\"files_not_read\": [" "json:\"t.yaml\""
+n218 4 e1_nulutf8 "encodings: a UTF-8 file with one NUL byte is NOT read -> exit 4, not EMPTY SCAN" \
+  "files NOT read : 1" "VERDICT CANNOT-DETERMINE" "!EMPTY SCAN"
+n218 4 e1_bad16 "encodings: a UTF-16 mark on bytes that do not decode is NOT read -> exit 4" \
+  "files NOT read : 1" "t.yaml" "!VERDICT OK"
+n218 4 e1_bad32 "encodings: a UTF-32 mark on bytes that do not decode is NOT read -> exit 4" \
+  "files NOT read : 1" "t.yaml" "!VERDICT OK"
+N218_FLAGS="--tolerate-unresolved" n218 4 e1_nul "encodings: --tolerate-unresolved does not forgive a file that was not read" \
+  "files NOT read : 1" "!OK-WITH-UNRESOLVED"
+n218 0 e1_latin1 "encodings: a Latin-1 file with an identifier in it is read as before (exit 0) and named once" \
+  "files not UTF-8: 1" "t.yaml" "files read     : 2" "VERDICT OK" "json:\"files_not_utf8\": [" "json:\"t.yaml\""
+n218 0 e1_latin1_noid "encodings: a Latin-1 file with no identifier in it is read as before and not named" \
+  "files read     : 2" "!files not UTF-8" "json:\"files_not_utf8\": []"
+
+# 2 — linked folders are not followed (a loop would never end), but they are named
+# like `build`, with the number of files of a type we read, counted without following
+# further links. A link to a folder inside the same scan root is named too.
+mkdir -p "${WORK}/l2/real" "${WORK}/l2/other" "${WORK}/l2out/outside" "${WORK}/l2bad/real"
+printf '%s\n' 'id: "HP:0001250"' 'label: "Seizure"' > "${WORK}/l2/real/a.yaml"
+printf '%s\n' 'id: "MONDO:0007947"' 'label: "Marfan syndrome"' > "${WORK}/l2out/outside/b.yaml"
+printf '%s\n' 'id: "HP:0001250"' 'label: "Seizure"' > "${WORK}/l2out/outside/c.txt"
+ln -s ../l2out/outside "${WORK}/l2/ext"        # a link out of the scan root
+ln -s real "${WORK}/l2/inroot"                 # a link to a folder inside the same root
+ln -s .. "${WORK}/l2/real/up"                  # a loop
+ln -s other "${WORK}/l2/emptylink"             # a link to a folder with nothing we read: nothing to say
+printf '%s\n' 'id: "NCIT:C5189"' 'label: "Radical Cystoprostatectomy"' > "${WORK}/l2bad/real/a.yaml"
+ln -s real "${WORK}/l2bad/inroot"
+n218 0 l2 "links: linked folders are named with their file counts, in the header and the JSON; the loop ends; exit 0 as before" \
+  "linked dirs    : 3 directories NOT followed, holding files of a type this tool reads: ext (2), inroot (1), real/up (1)" \
+  "files read     : 1" "VERDICT OK" "!emptylink" 'json:"linked_dirs": [' 'json:"dir": "ext"' 'json:"files": 2'
+n218 1 l2bad "links: a mismatch still exits 1 beside a linked folder (the exit code does not change)" \
+  "linked dirs    : 1 directory NOT followed" "inroot (1)" "mismatch=1"
+n218 0 l2/real "links: a scan root that is itself inside a loop still ends, and names only the link" \
+  "linked dirs    : 1 directory NOT followed" "up (1)"
+
+# 3 — file endings in any letter case, for every type: .PY, .Json, .TSV read as .py, .json, .tsv.
+c3_sample() { # <ext>: one wrong pair, written the way that type is read
+  case "$1" in
+    java|kt|py|ts|tsx|js|jsx|mjs|cjs|mts|cts) printf '%s\n' 'const x = ontologyClass("NCIT:C5189", "Radical Cystoprostatectomy")' ;;
+    json) printf '%s\n' '{"id": "NCIT:C5189", "label": "Radical Cystoprostatectomy"}' ;;
+    yaml|yml|rst|proto) printf '%s\n' 'id: "NCIT:C5189"' 'label: "Radical Cystoprostatectomy"' ;;
+    md|mdx|markdown) printf '%s\n' 'Radical Cystoprostatectomy [NCIT:C5189]' ;;
+    txt) printf '%s\n' 'NCIT:C5189 ! Radical Cystoprostatectomy' ;;
+    obo) printf '%s\n' '[Term]' 'id: NCIT:C5189' 'name: Radical Cystoprostatectomy' ;;
+    tsv) printf 'id\tlabel\nNCIT:C5189\tRadical Cystoprostatectomy\n' ;;
+    rs) printf '%s\n' 'fn f() { let d = HpoTermData::from_str("NCIT:C5189", "Radical Cystoprostatectomy", "x"); }' ;;
+  esac
+}
+for ext in obo tsv java rst yaml yml json md txt py proto kt ts js rs tsx jsx mjs cjs mts cts mdx markdown; do
+  up="$(printf '%s' "$ext" | tr 'a-z' 'A-Z')"
+  mix="$(printf '%s' "${ext:0:1}" | tr 'a-z' 'A-Z')${ext:1}"
+  miss=""
+  k=0
+  for v in "$ext" "$up" "$mix"; do
+    k=$((k+1))     # one folder each: a file system that ignores case would merge .py and .PY
+    mkdir -p "${WORK}/c3_${ext}_${k}"
+    c3_sample "$ext" > "${WORK}/c3_${ext}_${k}/a.${v}"
+    run_tool --offline-map "${MAP218}" "${WORK}/c3_${ext}_${k}"; rc=$?
+    if [ "$v" = "$ext" ]; then ref="$(grep -F 'SUMMARY' "${WORK}/out")"; [ $rc -eq 1 ] || miss="$miss; .$v exit $rc, wanted 1"; fi
+    [ $rc -eq 1 ] && [ "$(grep -F 'SUMMARY' "${WORK}/out")" = "$ref" ] || miss="$miss; .$v does not read like .$ext"
+  done
+  if [ -z "$miss" ]; then ok "case: .${up} and .${mix} are read exactly like .${ext} (MISMATCH, same summary)"
+  else bad "case: .${up} / .${mix} not read like .${ext} (${miss#; })" "${WORK}/out"; fi
+done
+mkdir -p "${WORK}/c3_build/build"
+printf '%s\n' '{"id": "HP:0001250", "label": "Seizure"}' > "${WORK}/c3_build/build/a.JSON"
+printf '%s\n' 'id: "HP:0001250"' 'label: "Seizure"' > "${WORK}/c3_build/ok.yaml"
+n218 0 c3_build "case: an upper-case .JSON in a skipped folder is counted like a .json" "build (1)"
+# A file named on the command line is read whatever its ending. An ending we do not know
+# means the line patterns only (ontologyClass calls, id: and label: lines): no language reader,
+# no `ID ! name`. The same file is not read at all when it is found in a folder.
+mkdir -p "${WORK}/c3_named"
+printf '%s\n' 'x = ontologyClass("NCIT:C5189", "Radical Cystoprostatectomy")' > "${WORK}/c3_named/a.xyz"
+printf '%s\n' 'NCIT:C5189 ! Radical Cystoprostatectomy' > "${WORK}/c3_named/b.xyz"
+run_tool --offline-map "${MAP218}" "${WORK}/c3_named/a.xyz"; rc=$?
+if [ $rc -eq 1 ] && has "${WORK}/out" "mismatch=1"; then ok "named directly: an unknown ending is read with the line patterns (ontologyClass call -> MISMATCH)"
+else bad "named directly: an unknown ending should be read with the line patterns (got exit ${rc})" "${WORK}/out"; fi
+run_tool --offline-map "${MAP218}" "${WORK}/c3_named/b.xyz"; rc=$?
+if [ $rc -eq 3 ] && has "${WORK}/out" "EMPTY SCAN"; then ok "named directly: an unknown ending gets no \`ID ! name\` reader (EMPTY SCAN, exit 3)"
+else bad "named directly: \`ID ! name\` in an unknown ending should not be read (got exit ${rc})" "${WORK}/out"; fi
+run_tool --offline-map "${MAP218}" "${WORK}/c3_named"; rc=$?
+if [ $rc -eq 3 ] && has "${WORK}/out" "EMPTY SCAN"; then ok "in a folder: an unknown ending is not read at all (EMPTY SCAN, exit 3)"
+else bad "in a folder: an unknown ending should not be read (got exit ${rc})" "${WORK}/out"; fi
+
+# 4 — JSON that does not parse and holds an identifier-shaped token: the line patterns
+# still run and their pairs still count, and the file is also a file NOT read, so the
+# verdict is exit 4 (or 1 with a mismatch), never OK.
+mkdir -p "${WORK}/j4_ok" "${WORK}/j4_bad" "${WORK}/j4_noid" "${WORK}/j4_deep" "${WORK}/j4_py"
+printf '%s\n' '{' '  "id": "HP:0001250",' '  "label": "Seizure"' > "${WORK}/j4_ok/cut.json"
+printf '%s\n' '{' '  "id": "NCIT:C5189",' '  "label": "Radical Cystoprostatectomy"' > "${WORK}/j4_bad/cut.json"
+printf '%s\n' '{"a": 1,' > "${WORK}/j4_noid/cut.json"
+printf '%s\n' 'id: "HP:0001250"' 'label: "Seizure"' > "${WORK}/j4_noid/ok.yaml"
+python3 -c 'print("[" * 3000 + "\"HP:0001250\"" + "]" * 3000)' > "${WORK}/j4_deep/deep.json"
+printf '%s\n' 'id: "HP:0001250"' 'label: "Seizure"' > "${WORK}/j4_deep/ok.yaml"
+printf '%s\n' 'def (:' 'id: "HP:0001250"' 'label: "Seizure"' > "${WORK}/j4_py/broken.py"
+n218 4 j4_ok "JSON that does not parse: its pair still counts (ok=1) and the file is NOT read -> exit 4, never OK" \
+  "ok=1 " "files NOT read : 1" "cut.json  (JSON does not parse" "cannot parse JSON" "VERDICT CANNOT-DETERMINE" "!VERDICT OK" \
+  'json:"files_not_read": [' 'json:"files_not_read_reasons"'
+N218_FLAGS="--tolerate-unresolved" n218 4 j4_ok "JSON that does not parse: --tolerate-unresolved does not forgive it" "files NOT read : 1" "!OK-WITH-UNRESOLVED"
+n218 1 j4_bad "JSON that does not parse: a mismatch the line patterns find is still exit 1, and the file is named" \
+  "mismatch=1" "files NOT read : 1" "cut.json"
+n218 0 j4_noid "JSON that does not parse and holds no identifier-shaped token: not named, as before" \
+  "!files NOT read" "cannot parse JSON" "VERDICT OK"
+n218 4 j4_deep "JSON nested too deep for the reader: the same, exit 4" "files NOT read : 1" "deep.json" "nesting too deep"
+n218 0 j4_py "another reader's warning stays a warning: a Python file that does not parse is not a file NOT read" \
+  "cannot parse Python" "!files NOT read" "VERDICT OK"
+
+# 5 — comparing labels: the letters and digits of every script count (NFKC, case folded);
+# space, punctuation and case are still ignored. Before, every character outside a-z and
+# 0-9 was dropped, so two labels in Cyrillic, Greek or Chinese were always "the same".
+cat >> "${MAP218}" <<'M'
+HP:0002001	Zürich fever
+HP:0002002	Лихорадка
+HP:0002003	Straße
+HP:0002005	—
+HP:0002006	Source é
+HP:0002007	Ἐπιληψία
+M
+mkdir -p "${WORK}/n5_cyr" "${WORK}/n5_cyr_ok" "${WORK}/n5_uml" "${WORK}/n5_uml_ok" "${WORK}/n5_full" "${WORK}/n5_fold" \
+         "${WORK}/n5_punct" "${WORK}/n5_dash" "${WORK}/n5_again" "${WORK}/n5_field" "${WORK}/n5_greek"
+printf '%s\n' 'id: "HP:0002002"' 'label: "Простуда"' > "${WORK}/n5_cyr/a.yaml"
+printf '%s\n' 'id: "HP:0002002"' 'label: "лихорадка"' > "${WORK}/n5_cyr_ok/a.yaml"
+printf '%s\n' 'id: "HP:0002001"' 'label: "Zörich fever"' > "${WORK}/n5_uml/a.yaml"
+printf '%s\n' 'id: "HP:0002001"' 'label: "ZÜRICH  fever!"' > "${WORK}/n5_uml_ok/a.yaml"
+printf '%s\n' 'id: "HP:0001250"' 'label: "ＳＥＩＺＵＲＥ"' > "${WORK}/n5_full/a.yaml"
+printf '%s\n' 'id: "HP:0002003"' 'label: "STRASSE"' > "${WORK}/n5_fold/a.yaml"
+printf '%s\n' 'id: "HP:0001250"' 'label: "seizure."' 'id: "MONDO:0007947"' 'label: "Marfan - syndrome"' > "${WORK}/n5_punct/a.yaml"
+printf '%s\n' 'id: "HP:0002005"' 'label: "名前"' > "${WORK}/n5_dash/a.yaml"
+printf '%s\n' 'id: "HP:0002007"' 'label: "Ἐπιληψία"' 'id: "HP:0001250"' 'label: "Seizure"' > "${WORK}/n5_greek/a.yaml"
+# where norm decides more than "same label": the text is the identifier written again
+printf '%s\n' 'v = [("HP:0001250", "Ä0001250"), ("MONDO:0007947", "Marfan syndrome")]' > "${WORK}/n5_again/a.py"
+# ... and whether a field word is the real name of some term of the ontology
+printf '%s\n' 'v = [("HP:0001250", "source"), ("MONDO:0007947", "Marfan syndrome")]' > "${WORK}/n5_field/a.py"
+n218 1 n5_cyr "labels: two different Cyrillic labels are a MISMATCH (they used to be 'the same')" "mismatch=1" "written='Простуда'"
+n218 0 n5_cyr_ok "labels: a Cyrillic label in another case is OK" "ok=1 " "mismatch=0"
+n218 1 n5_uml "labels: ö is not ü (the letter used to be dropped, so these were 'the same')" "mismatch=1"
+n218 0 n5_uml_ok "labels: case, space and punctuation are still ignored beside non-ASCII letters" "ok=1 " "mismatch=0"
+n218 0 n5_full "labels: NFKC, full-width letters read as plain ones" "ok=1 " "mismatch=0"
+n218 0 n5_fold "labels: case folding, STRASSE is Straße" "ok=1 " "mismatch=0"
+n218 0 n5_punct "labels: plain a-z labels, space, case and punctuation ignored as before" "ok=2 " "mismatch=0"
+n218 1 n5_dash "labels: a label with no letter or digit is compared stripped, not as the empty string" "mismatch=1"
+n218 0 n5_greek "labels: a Greek label equal to itself is OK" "ok=2 "
+n218 1 n5_again "norm in 'the identifier again': 'Ä0001250' is not the identifier 0001250, so it is judged" \
+  "mismatch=1" "written='Ä0001250'" "!the identifier again"
+n218 0 n5_field "norm in 'is a term called that': 'Source é' is not called 'source', so the field word is set aside" \
+  "not a label    : 1 pair" "mismatch=0"
+
+# Two Hindi words that differ only in a vowel sign, and a Latin-1 file whose label lost a letter.
+printf 'HP:0002008\tकि\n' >> "${MAP218}"
+mkdir -p "${WORK}/n5_sign" "${WORK}/n5_lost"
+printf '%s\n' 'id: "HP:0002008"' 'label: "कु"' > "${WORK}/n5_sign/a.yaml"
+printf 'id: "HP:0002001"\nlabel: "Z\374rich fever"\n' > "${WORK}/n5_lost/a.yaml"
+n218 1 n5_sign "labels: a vowel sign counts, two Hindi words that differ only in it are a MISMATCH" "mismatch=1"
+n218 4 n5_lost "labels: a right label in a Latin-1 file is UNRESOLVED, not a false MISMATCH and not OK" \
+  "mismatch=0" "unresolved=1 " "label-has-unreadable-characters" "files not UTF-8: 1"
+N218_FLAGS="--tolerate-unresolved" n218 4 n5_lost "labels: --tolerate-unresolved does not forgive a label nobody could read" "!OK-WITH-UNRESOLVED"
+
+# 6 — space around an identifier inside its quotes (a space, a no-break space, a
+# zero-width space) is not part of the identifier: stripped, and the pair is judged.
+# Space inside the identifier is as it was: no pair.
+c6_sample() { # <kind> <pad>
+  local p="$2" w='Radical Cystoprostatectomy'
+  case "$1" in
+    json)   printf '{"id": "%sNCIT:C5189%s", "label": "%s"}\n' "$p" "$p" "$w" ;;
+    py)     printf 'd = {"id": "%sNCIT:C5189%s", "label": "%s"}\n' "$p" "$p" "$w" ;;
+    pycall) printf 'c = ontologyClass("%sNCIT:C5189%s", "%s")\n' "$p" "$p" "$w" ;;
+    java)   printf 'class A { Object a = ontologyClass("%sNCIT:C5189%s", "%s"); }\n' "$p" "$p" "$w" ;;
+    javab)  printf 'class A { Object a = b.setId("%sNCIT:C5189%s").setLabel("%s"); }\n' "$p" "$p" "$w" ;;
+    kt)     printf 'val a = ontologyClass("%sNCIT:C5189%s", "%s")\n' "$p" "$p" "$w" ;;
+    rs)     printf 'fn f() { let d = HpoTermData::from_str("%sNCIT:C5189%s", "%s", "x"); }\n' "$p" "$p" "$w" ;;
+    rsfield) printf 'fn f() -> T {\n    T {\n        id: "%sNCIT:C5189%s".to_string(),\n        label: "%s".to_string(),\n    }\n}\n' "$p" "$p" "$w" ;;
+    ts)     printf "const c = ontologyClass('%sNCIT:C5189%s', '%s');\n" "$p" "$p" "$w" ;;
+    tsobj)  printf "const o = { id: '%sNCIT:C5189%s', label: '%s' };\n" "$p" "$p" "$w" ;;
+    yaml)   printf 'id: "%sNCIT:C5189%s"\nlabel: "%s"\n' "$p" "$p" "$w" ;;
+    yamlsq) printf "id: '%sNCIT:C5189%s'\nlabel: '%s'\n" "$p" "$p" "$w" ;;
+    tsv)    printf 'id\tlabel\n"%sNCIT:C5189%s"\t%s\n' "$p" "$p" "$w" ;;
+  esac
+}
+SP=" "; NB="$(printf '\302\240')"; ZW="$(printf '\342\200\213')"
+for kind in json:json py:py pycall:py java:java javab:java kt:kt rs:rs rsfield:rs ts:ts tsobj:ts yaml:yaml yamlsq:yaml tsv:tsv; do
+  k="${kind%%:*}"; ext="${kind##*:}"; miss=""
+  for padname in SP NB ZW; do
+    eval "pad=\${$padname}"
+    mkdir -p "${WORK}/c6_${k}_${padname}"
+    c6_sample "$k" "$pad" > "${WORK}/c6_${k}_${padname}/a.${ext}"
+    run_tool --offline-map "${MAP218}" "${WORK}/c6_${k}_${padname}"; rc=$?
+    if [ $rc -ne 1 ] || hasnt "${WORK}/out" "mismatch=1" || hasnt "${WORK}/out" "NCIT:C5189  written='Radical Cystoprostatectomy'" \
+       || has "${WORK}/out" "unlabelled ids"; then miss="${miss} ${padname}(exit ${rc})"; fi
+  done
+  if [ -z "$miss" ]; then ok "padding: ${k} (.${ext}): space, no-break and zero-width space around the identifier are stripped, the pair is judged"
+  else bad "padding: ${k} (.${ext}) not judged with:${miss}" "${WORK}/out"; fi
+done
+mkdir -p "${WORK}/c6_inside"
+printf '%s\n' 'id: "NCIT:C5 189"' 'label: "Radical Cystoprostatectomy"' > "${WORK}/c6_inside/a.yaml"
+printf '%s\n' 'x = {"id": "NCIT:C5 189", "label": "Radical Cystoprostatectomy"}' > "${WORK}/c6_inside/b.py"
+n218 3 c6_inside "padding: a space INSIDE the identifier is as before, no pair" "!mismatch=1" "EMPTY SCAN"
+
+# 7 — --tolerate-unresolved forgives lookups that did not answer and unknown prefixes.
+# An identifier the service says does not exist (OLS4: no such term; the offline map's
+# __NOTFOUND__) is not forgiven: exit 4.
+cat >> "${MAP218}" <<'M'
+HP:0002010	__ERROR__
+HP:0002011	__NOTFOUND__
+M
+mkdir -p "${WORK}/t7_nf" "${WORK}/t7_err" "${WORK}/t7_unk" "${WORK}/t7_mixed" "${WORK}/t7_mm"
+printf '%s\n' 'id: "HP:0002011"' 'label: "Zirli bloom"' 'x:' '  id: "HP:0001250"' '  label: "Seizure"' > "${WORK}/t7_nf/a.yaml"
+printf '%s\n' 'id: "HP:0002010"' 'label: "Zirli bloom"' 'x:' '  id: "HP:0001250"' '  label: "Seizure"' > "${WORK}/t7_err/a.yaml"
+printf '%s\n' 'id: "ZZZNOTANONTOLOGY:12345"' 'label: "Zirli bloom"' 'x:' '  id: "HP:0001250"' '  label: "Seizure"' > "${WORK}/t7_unk/a.yaml"
+cat "${WORK}/t7_nf/a.yaml" "${WORK}/t7_unk/a.yaml" | grep -v '^x:\|^  ' > "${WORK}/t7_mixed/a.yaml"
+cat "${WORK}/t7_nf/a.yaml" > "${WORK}/t7_mm/a.yaml"; printf '%s\n' 'y:' '  id: "NCIT:C5189"' '  label: "Radical Cystoprostatectomy"' >> "${WORK}/t7_mm/a.yaml"
+N218_FLAGS="--tolerate-unresolved" n218 4 t7_nf "tolerate: an identifier the service says does not exist is NOT forgiven -> exit 4" \
+  "reason=term-not-found-in-ols4" "VERDICT CANNOT-DETERMINE" "!OK-WITH-UNRESOLVED" "unresolved=1 "
+N218_FLAGS="" n218 4 t7_nf "tolerate off: the same file is exit 4 as before" "VERDICT CANNOT-DETERMINE"
+N218_FLAGS="--tolerate-unresolved" n218 0 t7_err "tolerate: a lookup that did not answer is forgiven (exit 0, still reported)" \
+  "reason=simulated-lookup-failure" "OK-WITH-UNRESOLVED" "unresolved=1 "
+N218_FLAGS="--tolerate-unresolved" n218 0 t7_unk "tolerate: an unknown prefix is forgiven (exit 0, still reported)" \
+  "reason=unknown-prefix:ZZZNOTANONTOLOGY" "OK-WITH-UNRESOLVED"
+N218_FLAGS="--tolerate-unresolved" n218 4 t7_mixed "tolerate: one forgiven and one not forgiven -> exit 4" \
+  "reason=unknown-prefix" "reason=term-not-found-in-ols4" "!OK-WITH-UNRESOLVED"
+N218_FLAGS="--tolerate-unresolved" n218 1 t7_mm "tolerate: a mismatch still outranks it -> exit 1" "mismatch=1"
+run_tool --no-network --tolerate-unresolved "${WORK}/t7_err"; rc=$?
+if [ $rc -eq 0 ] && has "${WORK}/out" "OK-WITH-UNRESOLVED" && has "${WORK}/out" "network-disabled"; then
+  ok "tolerate: no network (every lookup failed to answer) is forgiven, exit 0"
+else bad "tolerate: --no-network should be forgiven (got exit ${rc})" "${WORK}/out"; fi
+
+# 9 — a pipe, socket or device is never opened: opening one can wait for ever. No such file
+# is made here (one hung a run and could not be stopped). The type is FAKED: with
+# OTV_TEST_NOT_REGULAR=<name start> the tool is told that file is a named pipe. The tool's
+# own check for a real one is the same call, os.stat(path), and is not exercised by this case.
+mkdir -p "${WORK}/f9"
+printf '%s\n' 'id: "HP:0001250"' 'label: "Seizure"' > "${WORK}/f9/ok.yaml"
+printf '%s\n' 'id: "NCIT:C5189"' 'label: "Radical Cystoprostatectomy"' > "${WORK}/f9/pipe-looking.yaml"
+OTV_TEST_NOT_REGULAR=pipe-looking n218 4 f9 "not a regular file: in a folder it is never opened, a file NOT read -> exit 4" \
+  "files NOT read : 1" "pipe-looking.yaml  (not a regular file" "mismatch=0" "ok=1 " "!Radical Cystoprostatectomy" \
+  "json:\"pipe-looking.yaml\"" "!VERDICT OK"
+OTV_TEST_NOT_REGULAR=pipe-looking n218 4 f9/pipe-looking.yaml "not a regular file: named directly it is never opened either (exit 4, not EMPTY SCAN)" \
+  "files NOT read : 1" "pipe-looking.yaml  (not a regular file" "!EMPTY SCAN" "!Radical Cystoprostatectomy"
+OTV_TEST_NOT_REGULAR=pipe-looking N218_FLAGS="--tolerate-unresolved" n218 4 f9 "not a regular file: --tolerate-unresolved does not forgive it" \
+  "files NOT read : 1" "!OK-WITH-UNRESOLVED"
+n218 1 f9 "not a regular file: control, the same folder without the fake type is read, and the mismatch is found" "mismatch=1"
+
+# 8 — a crash is never exit 1. An exception inside one file: that file is NOT read, with the
+# class name of the exception, and the run goes on. An exception anywhere else, or an
+# offline map that cannot be read: one line on stderr, exit 2, no traceback, nothing of
+# any file's content. The crashes are made by test hooks (OTV_TEST_CRASH=file:<name> or main).
+mkdir -p "${WORK}/x8"
+printf '%s\n' 'id: "HP:0001250"' 'label: "Seizure"' > "${WORK}/x8/ok.yaml"
+printf '%s\n' 'id: "NCIT:C5189"' 'label: "Radical Cystoprostatectomy"' > "${WORK}/x8/boom.yaml"
+OTV_TEST_CRASH=file:boom.yaml n218 4 x8 "crash in one file: that file is NOT read with the exception's class name, the run goes on -> exit 4" \
+  "files NOT read : 1" "boom.yaml  (exception: RuntimeError)" "ok=1 " "VERDICT CANNOT-DETERMINE" "!Traceback" "!Radical Cystoprostatectomy" "!test hook" \
+  "json:\"exception: RuntimeError\""
+mkdir -p "${WORK}/x8b"
+cp "${WORK}/x8/boom.yaml" "${WORK}/x8b/boom.yaml"
+printf '%s\n' 'id: "NCIT:C5189"' 'label: "Radical Cystoprostatectomy"' > "${WORK}/x8b/bad.yaml"
+OTV_TEST_CRASH=file:boom.yaml n218 1 x8b "crash in one file: a mismatch found in another file is still exit 1" "mismatch=1" "boom.yaml  (exception: RuntimeError)"
+OTV_TEST_CRASH=main n218 2 x8 "crash elsewhere: exit 2, one line, no traceback, no verdict" \
+  "internal error (RuntimeError)" "!Traceback" "!SUMMARY" "!Radical" "!files read"
+if [ "$(wc -l < "${WORK}/out" | tr -d ' ')" = 1 ]; then ok "crash elsewhere: the output is one line"
+else bad "crash elsewhere: the output should be one line" "${WORK}/out"; fi
+printf 'HP:0001250\tSeiz\xff\xfeure\n' > "${WORK}/badmap.tsv"
+run_tool --offline-map "${WORK}/badmap.tsv" "${WORK}/x8"; rc=$?
+if [ $rc -eq 2 ] && has "${WORK}/out" "cannot read --offline-map file" && hasnt "${WORK}/out" "Traceback" && hasnt "${WORK}/out" "VERDICT" \
+   && [ "$(wc -l < "${WORK}/out" | tr -d ' ')" = 1 ]; then
+  ok "offline map that does not decode: one line on stderr, exit 2, no traceback"
+else bad "offline map that does not decode should be exit 2 with one line (got exit ${rc})" "${WORK}/out"; fi
+cp "${MAP218}" "${WORK}/lockedmap.tsv"; chmod 000 "${WORK}/lockedmap.tsv"
+if [ ! -r "${WORK}/lockedmap.tsv" ]; then      # root reads everything: then there is nothing to test
+  run_tool --offline-map "${WORK}/lockedmap.tsv" "${WORK}/x8"; rc=$?
+  if [ $rc -eq 2 ] && has "${WORK}/out" "cannot read --offline-map file" && hasnt "${WORK}/out" "Traceback"; then
+    ok "offline map that cannot be opened: exit 2, no traceback"
+  else bad "offline map that cannot be opened should be exit 2 (got exit ${rc})" "${WORK}/out"; fi
+fi
+chmod 600 "${WORK}/lockedmap.tsv"
+
+# 10 — the manual. Its example output is the program's own output: the first example
+# runs `./ontology-term-validate.sh examples/mismatch`, a path that exists, and what
+# follows it in the manual is compared with a real run. Only the resolver line differs,
+# since this run uses an offline map and the manual shows the live service.
+README218=""; EX218=""
+for c in "${HERE}/README.md" "${HERE}/../../artifacts/validator-release/README.md"; do
+  if [ -f "$c" ]; then README218="$c"; break; fi
+done
+for c in "${HERE}/examples" "${HERE}/../../artifacts/validator-release/examples"; do
+  if [ -d "$c/mismatch" ]; then EX218="$c"; break; fi
+done
+if [ -n "${README218}" ] && [ -n "${EX218}" ]; then
+  awk '/^\$ \.\/ontology-term-validate\.sh examples\/mismatch$/{f=1;next} f&&/^```$/{exit} f' "${README218}" > "${WORK}/readme_sample.txt"
+  printf 'NCIT:C5189\tBreast Extraskeletal Osteosarcoma\nNCIT:C51899\tRadical Cystoprostatectomy\n' > "${WORK}/ex_map.tsv"
+  run_tool --offline-map "${WORK}/ex_map.tsv" "${EX218}/mismatch"; rc=$?
+  sed 's#^resolver       : offline-map$#resolver       : https://www.ebi.ac.uk/ols4/api#' "${WORK}/out" > "${WORK}/ex_real.txt"
+  if [ $rc -eq 1 ] && [ -s "${WORK}/readme_sample.txt" ] && cmp -s "${WORK}/readme_sample.txt" "${WORK}/ex_real.txt"; then
+    ok "README: the example output, as printed, is what the tool prints for examples/mismatch (exit 1)"
+  else
+    bad "README: the example output is not what the tool prints for examples/mismatch (exit ${rc})" "${WORK}/out"
+    diff "${WORK}/readme_sample.txt" "${WORK}/ex_real.txt" | sed 's/^/        | diff: /'
+  fi
+  run_tool --offline-map "${MAP218}" "${EX218}/clean"; rc=$?
+  if [ $rc -eq 0 ] && has "${WORK}/out" "pairs=3"; then ok "README: examples/clean exits 0 with the three pairs"
+  else bad "README: examples/clean should exit 0 with pairs=3 (got exit ${rc})" "${WORK}/out"; fi
+else
+  bad "README: the manual or its examples were not found beside the selftest, so the example output was not compared" "${WORK}/out"
+fi
+# END-218
+
+# ── LONG RUNS, LOST CHARACTERS, SIGNS THAT ARE NO LETTERS ─────────────────────
+# run_limited <seconds> <tool args...>   like run_tool, with a time limit. Exit 142 means the
+# limit was reached. perl's alarm ends the tool script; it cannot end the Python the script
+# started, so the same number of CPU seconds is also set with ulimit, which the kernel
+# enforces on every process of the run. Nothing is left running after a hang.
+run_limited() {
+  local secs="$1"; shift
+  ( ulimit -t $((secs + 2)) 2>/dev/null
+    perl -e 'alarm shift; exec @ARGV' "$secs" "${TOOL}" "$@" ) > "${WORK}/out" 2>&1
+  return $?
+}
+
+# r2 <exit-or-"any"> <dir> <name> <seconds> <needle>...   same needles as n218, with a limit
+r2() {
+  local want="$1" dir="$2" name="$3" secs="$4" miss="" n; shift 4
+  run_limited "$secs" --offline-map "${MAP218}" "${WORK}/${dir}"; local rc=$?
+  if [ "$want" = any ]; then
+    case "$rc" in 0|1|3|4) ;; *) miss="exit ${rc} (limit ${secs}s)" ;; esac
+  else
+    [ $rc -eq "$want" ] || miss="exit ${rc}, wanted ${want}"
+  fi
+  for n in "$@"; do
+    case "$n" in
+      '!'*) hasnt "${WORK}/out" "${n#!}" || miss="${miss}; has '${n#!}'" ;;
+      *)    has   "${WORK}/out" "$n"     || miss="${miss}; lacks '$n'" ;;
+    esac
+  done
+  if [ -z "$miss" ]; then ok "$name"; else bad "$name (${miss})" "${WORK}/out"; fi
+}
+
+# 1 — a long run of spaces after an identifier took the pattern for a YAML `id:` line
+# longer than the run is long squared: 20,000 spaces, then one more character.
+for ext in yaml json md txt proto rst; do
+  mkdir -p "${WORK}/r2_pad_${ext}"
+  python3 - "${WORK}/r2_pad_${ext}/t.${ext}" <<'PY'
+import sys
+open(sys.argv[1], "w").write("- id: HP:0001250" + " " * 20000 + "x\n")
+PY
+  r2 any "r2_pad_${ext}" "20,000 spaces after an identifier in a .${ext} file end in 10 s" 10 "VERDICT"
+done
+mkdir -p "${WORK}/r2_pad_ok"
+python3 - "${WORK}/r2_pad_ok" <<'PY'
+import sys
+d = sys.argv[1]
+open(d + "/a.yaml", "w").write("- id: HP:0001250" + " " * 500 + "\n  label: Seizure\n")
+open(d + "/b.yaml", "w").write('- id: "MONDO:0007947"   # x\n  label: Marfan syndrome\n')
+open(d + "/c.yaml", "w").write("- id: 'NCIT:C5189' ,\n  label: Breast Extraskeletal Osteosarcoma\n")
+PY
+r2 0 r2_pad_ok "control, a padded id: line and the closing marks are still read" 10 "pairs=3" "ok=3 " "files read     : 3"
+
+# 2 — a name that lost a character is never OK. U+FFFD is no letter, so `Micro<FFFD>cephaly`
+# used to compare equal to `Microcephaly` and read OK. It is judged before any comparison.
+# Where a pair has a second label that is whole, that one is judged.
+printf 'HP:0000252\tMicrocephaly\tSmall head\n' >> "${MAP218}"
+for d in r2_lost_mid r2_lost_end r2_alt_ok r2_alt_bad r2_alt_both r2_alt_first; do mkdir -p "${WORK}/${d}"; done
+python3 - "${WORK}" <<'PY'
+import sys
+w = sys.argv[1]
+def put(name, text):
+    with open(w + "/" + name, "wb") as fh:
+        fh.write(text.encode("latin-1"))
+put("r2_lost_mid/t.yaml", 'id: "HP:0000252"\nlabel: "Micro\xe9cephaly"\n')
+put("r2_lost_end/t.yaml", 'id: "HP:0000252"\nlabel: "Microcephaly \xe9"\n')
+put("r2_alt_ok/a.rs", 'fn f() { let x = row("Micro\xe9cephaly", "HP:0000252", "Microcephaly"); }\n')
+put("r2_alt_bad/a.rs", 'fn f() { let x = row("Micro\xe9cephaly", "HP:0000252", "Marfan syndrome"); }\n')
+put("r2_alt_both/a.rs", 'fn f() { let x = row("Micro\xe9cephaly", "HP:0000252", "Small h\xe9ad"); }\n')
+put("r2_alt_first/a.rs", 'fn f() { let x = row("Microcephaly", "HP:0000252", "Micro\xe9"); }\n')
+PY
+n218 4 r2_lost_mid "'Micro<byte E9>cephaly' in a Latin-1 file is UNRESOLVED (exit 4), no longer OK" \
+  "unresolved=1 " "label-has-unreadable-characters" "ok=0 " "mismatch=0" "!VERDICT OK"
+n218 4 r2_lost_end "'Microcephaly <byte E9>' in a Latin-1 file is UNRESOLVED (exit 4), no longer OK" \
+  "unresolved=1 " "label-has-unreadable-characters" "ok=0 " "!VERDICT OK"
+n218 0 r2_alt_ok "a damaged label with a whole second label that matches: the whole one is judged (OK)" \
+  "ok=1 " "unresolved=0"
+n218 1 r2_alt_bad "a damaged label with a whole second label that is wrong: the whole one is judged (MISMATCH)" \
+  "mismatch=1" "written='Marfan syndrome'"
+n218 4 r2_alt_both "both labels damaged: UNRESOLVED" "unresolved=1 " "ok=0 "
+n218 0 r2_alt_first "control, the first label is whole and right and the second is damaged: OK" "ok=1 "
+
+# 3 — signs that are no letters. The trade and service mark signs are dropped before NFKC
+# (which would turn them into the letters TM and SM); the variation selectors, U+034F and
+# U+180B to U+180D are marks that pick a glyph and are no part of a name. A raised digit is
+# a digit: `cm²` and `cm³` are different names, so a footnote mark on a name is a MISMATCH.
+printf 'HP:Imag98\tArea in cm²\nHP:Imag99\tZirli bloom\n' >> "${MAP218}"
+for d in r2_sign_ok r2_sign_note r2_sign_cm r2_sign_hindi; do mkdir -p "${WORK}/${d}"; done
+python3 - "${WORK}" <<'PY'
+import sys
+w = sys.argv[1]
+def pairs(items):
+    return "".join('id: "%s"\nlabel: "%s"\n' % (i, l) for i, l in items)
+ok = [("HP:0001250", "Seizure\u2122"), ("MONDO:0007947", "Marfan syndrome\u2120"),
+      ("HP:0000252", "Micro\ufe0fcephaly"), ("NCIT:C51899", "Radical\u034f Cystoprostatectomy"),
+      ("NCIT:C5189", "Breast Extraskeletal Osteosarcoma\U000e0100"), ("HP:Imag99", "Zirli\u180b bloom\u180d")]
+open(w + "/r2_sign_ok/a.yaml", "w", encoding="utf-8").write(pairs(ok))
+open(w + "/r2_sign_note/a.yaml", "w", encoding="utf-8").write(pairs([("HP:0000252", "Microcephaly\u00b9")]))
+open(w + "/r2_sign_cm/a.yaml", "w", encoding="utf-8").write(pairs([("HP:Imag98", "Area in cm\u00b3")]))
+PY
+n218 0 r2_sign_ok "™ and ℠, U+FE0F, U+034F, U+E0100 and U+180B/180D on a name are no part of the name: all OK" \
+  "ok=6 " "mismatch=0" "unresolved=0"
+n218 1 r2_sign_note "'Microcephaly¹' stays a MISMATCH (a raised digit is a digit)" "mismatch=1" "written='Microcephaly¹'"
+n218 1 r2_sign_cm "'Area in cm³' against 'Area in cm²' is a MISMATCH" "mismatch=1"
+
+# 4 — the left-to-right and right-to-left marks (U+200E, U+200F) around an identifier are
+# padding, like the zero-width space. The same sample kinds as the padding cases above.
+LRM="$(printf '\342\200\216')"; RLM="$(printf '\342\200\217')"
+for kind in json:json py:py pycall:py java:java javab:java kt:kt rs:rs rsfield:rs ts:ts tsobj:ts yaml:yaml yamlsq:yaml tsv:tsv; do
+  k="${kind%%:*}"; ext="${kind##*:}"; miss=""
+  for padname in LRM RLM; do
+    eval "pad=\${$padname}"
+    mkdir -p "${WORK}/r2_${k}_${padname}"
+    c6_sample "$k" "$pad" > "${WORK}/r2_${k}_${padname}/a.${ext}"
+    run_tool --offline-map "${MAP218}" "${WORK}/r2_${k}_${padname}"; rc=$?
+    if [ $rc -ne 1 ] || hasnt "${WORK}/out" "mismatch=1" || hasnt "${WORK}/out" "NCIT:C5189  written='Radical Cystoprostatectomy'" \
+       || has "${WORK}/out" "unlabelled ids"; then miss="${miss} ${padname}(exit ${rc})"; fi
+  done
+  if [ -z "$miss" ]; then ok "${k} (.${ext}): a left-to-right or right-to-left mark around the identifier is stripped, the pair is judged"
+  else bad "${k} (.${ext}) not judged with:${miss}" "${WORK}/out"; fi
+done
+
+# ── LONG RUNS THAT HELD THE CHECKER, AND CLOSED OUTPUTS ───────────────────────
+# One made-up file for each repaired place: a long run, and BEHIND it a wrong pair
+# (MONDO:0007947 written 'Seizure'), which must still be found. The limit is 5 s.
+# The sizes are the ones at which the old code needs far more than that: 20,000
+# characters for h1 and h2, 80,000 for the others: most of those took 1 to 4 s at
+# 20,000, so a case that small would have passed without the repair.
+python3 - "${WORK}" <<'PY'
+import sys
+w = sys.argv[1]
+y = "- id: MONDO:0007947\n  label: Seizure\n"
+t = "const a = [{id: 'MONDO:0007947', label: 'Seizure'}];\n"
+r = 'fn f() { oc("MONDO:0007947", "Seizure"); }\n'
+n = 80000
+files = {
+    "h1/a.yaml": "- id: HP:0001250\n  label: Seizure" + " " * 20000 + "x\n" + y,
+    "h1b/a.yaml": "- id: HP:0001250\n  label: Seizure" + " " * n + "x\n" + y,
+    "h1n/a.yaml": "- id: HP:0001250\n  label: Disease\n  name: Seizure" + " " * n + "x\n" + y,
+    "h2/a.ts": "//" + " " * 20000 + "HP:0001250 Seizure\n" + t,
+    "h2b/a.ts": "const m = {\n 'HP:0001250': 'z', // Seizure" + " " * n + "x\n};\n" + t,
+    "h3/a.ts": "x = " + "(/[" * (n // 3) + "\n" + t,
+    "h4/a.ts": "x = `" + r'${\"}' * (n // 5) + "`;\n" + t,
+    "h5/a.rs": "// " + '\\"' * (n // 2) + "\n" + r,
+    "h6/a.yaml": "- id: HP:0001250\n  label: Seizure" + '\\"' * (n // 2) + "x\n" + y,
+    "h7/a.rs": ("/*" + "x" * (n // 900 - 2)) * 900 + "\n" + r,
+    "h8/a.rs": '"HP:0001250"' + " " * n + '"Seizure"\n' + r,
+}
+import os
+for name, text in files.items():
+    os.makedirs(w + "/r225_" + os.path.dirname(name), exist_ok=True)
+    with open(w + "/r225_" + name, "w", encoding="utf-8") as fh:
+        fh.write(text)
+PY
+while IFS='|' read -r h what; do
+  run_limited 5 --offline-map "${MAP}" "${WORK}/r225_${h}"; rc=$?
+  if [ $rc -eq 1 ] && has "${WORK}/out" "MONDO:0007947  written='Seizure'"; then
+    ok "${h}: ${what}: ends in 5 s and the wrong pair behind it is found"
+  else
+    head -c 1500 "${WORK}/out" > "${WORK}/out.head"
+    bad "${h}: ${what} (exit ${rc}, wanted 1 within 5 s)" "${WORK}/out.head"
+  fi
+done <<'L'
+h1|blanks after a YAML label
+h1b|80,000 blanks after a YAML label
+h1n|80,000 blanks after a YAML name beside a category label
+h2|blanks after // in a script
+h2b|blanks inside the comment that labels a table key
+h3|a line of (/[ in a script
+h4|unclosed quotes inside ${} in a template
+h5|escaped quotes in a Rust comment
+h6|escaped quotes in a YAML value
+h7|nested /* in Rust
+h8|blanks between two Rust strings
+L
+
+# `// (ID)` after a table entry names an ID and no name: the comment is not the
+# entry's label. A repair for long blanks once made it one, which turned a clean
+# file into a MISMATCH and, beside another ID, an unread entry into an OK.
+for ext in ts js md; do
+  python3 - "${WORK}" "${ext}" <<'PY'
+import os, sys
+w, ext = sys.argv[1:]
+colour = "const T = {\n  'HP:0001250': '#ff8800', // (HP:0001250)\n};\n"
+other = "const T = {\n  'HP:0001250': 'Seizure', // (MONDO:0007947)\n};\n"
+wrong = "const a = [{id: 'MONDO:0007947', label: 'Seizure'}];\n"
+for kind, text in (("colour", colour), ("other", other), ("wrong", colour + other + wrong)):
+    if ext == "md":
+        text = "```ts\n" + text + "```\n"
+    os.makedirs("%s/r225_%s_%s" % (w, kind, ext), exist_ok=True)
+    with open("%s/r225_%s_%s/a.%s" % (w, kind, ext, ext), "w") as fh:
+        fh.write(text)
+PY
+  miss=""
+  for kind in colour other; do
+    run_tool --offline-map "${MAP}" "${WORK}/r225_${kind}_${ext}"; rc=$?
+    { [ $rc -eq 3 ] && has "${WORK}/out" "pairs=0"; } || miss="${miss} ${kind}(exit ${rc})"
+  done
+  if [ -z "$miss" ]; then ok ".${ext}: a table comment that is only '(ID)' is not read as the entry's label"
+  else bad ".${ext}: a table comment that is only '(ID)' became a label:${miss}" "${WORK}/out"; fi
+  run_tool --offline-map "${MAP}" "${WORK}/r225_wrong_${ext}"; rc=$?
+  if [ $rc -eq 1 ] && has "${WORK}/out" "mismatch=1" && has "${WORK}/out" "pairs=1" \
+     && has "${WORK}/out" "MONDO:0007947  written='Seizure'"; then
+    ok ".${ext}: beside those comments the one wrong pair is the only pair"
+  else bad ".${ext}: beside those comments only the wrong pair is a pair (exit ${rc})" "${WORK}/out"; fi
+done
+
+# The regex literal is read in one walk and has no length limit: a long one stays a
+# literal, so the backtick inside it does not open a string that hides the pair behind.
+mkdir -p "${WORK}/r225_long_rx"
+python3 - "${WORK}/r225_long_rx/a.ts" <<'PY'
+import sys
+rx = "/" + "a" * 3000 + "[`]" + "b" * 3000 + "/g"
+open(sys.argv[1], "w").write("const r = " + rx + ";\nconst a = [{id: 'MONDO:0007947', label: 'Seizure'}];\n")
+PY
+run_limited 5 --offline-map "${MAP}" "${WORK}/r225_long_rx"; rc=$?
+if [ $rc -eq 1 ] && has "${WORK}/out" "mismatch=1" && has "${WORK}/out" "pairs=1" \
+   && has "${WORK}/out" "MONDO:0007947  written='Seizure'"; then
+  ok "a regex literal of 6,000 characters is still a literal: one pair, the one behind it"
+else bad "a long regex literal is not read as a literal (exit ${rc})" "${WORK}/out"; fi
+
+# A closed or broken output gives the code that open outputs give: never clean for a
+# wrong pair, never "wrong" for a clean file. `gone` is a reader that has left before
+# the tool writes (the tool starts a second later), so the result is not a race.
+printf 'const a = [{id: "HP:0001250", label: "Seizure"}];\n' > "${WORK}/r225_clean.ts"
+printf 'const a = [{id: "MONDO:0007947", label: "Seizure"}];\n' > "${WORK}/r225_wrong.ts"
+r225_code() { # r225_code <open|gone|no-out|no-err|neither> <tool args...>  -> prints the exit code
+  local how="$1"; shift
+  case "$how" in
+    open)    "${TOOL}" "$@" >/dev/null 2>&1; echo $? ;;
+    gone)    { sleep 1; "${TOOL}" "$@" 2>/dev/null; echo $? > "${WORK}/r225.rc"; } | true; cat "${WORK}/r225.rc" ;;
+    no-out)  ( "${TOOL}" "$@" >&- 2>/dev/null ); echo $? ;;
+    no-err)  ( "${TOOL}" "$@" >/dev/null 2>&- ); echo $? ;;
+    neither) ( "${TOOL}" "$@" >&- 2>&- ); echo $? ;;
+    gone-err)  { sleep 1; "${TOOL}" "$@" 2>&1 >/dev/null; echo $? > "${WORK}/r225.rc"; } | true; cat "${WORK}/r225.rc" ;;
+    gone-both) { sleep 1; "${TOOL}" "$@" 2>&1; echo $? > "${WORK}/r225.rc"; } | true; cat "${WORK}/r225.rc" ;;
+  esac
+}
+for c in "a clean file|0|${WORK}/r225_clean.ts" "a wrong pair|1|${WORK}/r225_wrong.ts" "a usage error|2|${WORK}/r225_no_such_path"; do
+  what="${c%%|*}"; rest="${c#*|}"; want="${rest%%|*}"; path="${rest#*|}"; got=""
+  for how in open gone no-out no-err neither; do
+    got="${got} ${how}=$(r225_code "$how" --offline-map "${MAP}" "$path")"
+  done
+  if [ "$got" = " open=${want} gone=${want} no-out=${want} no-err=${want} neither=${want}" ]; then
+    ok "${what} exits ${want} with open, closed and abandoned outputs"
+  else printf '%s\n' "got:${got}" > "${WORK}/out"; bad "${what}: the exit code must be ${want} whatever the outputs are" "${WORK}/out"; fi
+done
+# The same for standard error, with runs that do write to it: an unclosed quote
+# above a record warns, and an unwritable --json says so.
+mkdir -p "${WORK}/r225_warn_clean" "${WORK}/r225_warn_wrong"
+printf 'k: "x\n---\nid: HP:0001250\nlabel: Seizure\n' > "${WORK}/r225_warn_clean/a.yaml"
+printf 'k: "x\n---\nid: MONDO:0007947\nlabel: Seizure\n' > "${WORK}/r225_warn_wrong/a.yaml"
+for c in "a clean file that warns|0|" "a wrong pair that warns|1|" "an unwritable --json|2|${WORK}/r225_no_dir/x.json"; do
+  what="${c%%|*}"; rest="${c#*|}"; want="${rest%%|*}"; json="${rest#*|}"
+  case "$want" in 1) dir="${WORK}/r225_warn_wrong" ;; *) dir="${WORK}/r225_warn_clean" ;; esac
+  set -- --offline-map "${MAP}"; [ -z "$json" ] || set -- "$@" --json "$json"; set -- "$@" "$dir"
+  "${TOOL}" "$@" 2>"${WORK}/r225.err" >/dev/null; got=""
+  [ -s "${WORK}/r225.err" ] || got=" nothing-written-to-stderr"
+  for how in open gone-err gone-both; do got="${got} ${how}=$(r225_code "$how" "$@")"; done
+  if [ "$got" = " open=${want} gone-err=${want} gone-both=${want}" ]; then
+    ok "${what} exits ${want} when nobody reads standard error"
+  else printf '%s\n' "got:${got}" > "${WORK}/out"; bad "${what}: the exit code must be ${want} when nobody reads standard error" "${WORK}/out"; fi
+done
+rm -f "${WORK}/r225.json"
+( "${TOOL}" --offline-map "${MAP}" --json "${WORK}/r225.json" "${WORK}/r225_wrong.ts" >&- 2>&- ); rc=$?
+if [ $rc -eq 1 ] && has "${WORK}/r225.json" '"exit": 1'; then
+  ok "--json is written with both outputs closed"
+else bad "--json must be written with both outputs closed (exit ${rc})" "${WORK}/out"; fi
 
 # ── network cases ────────────────────────────────────────────────────────────
 echo ""
